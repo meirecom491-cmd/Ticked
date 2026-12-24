@@ -15,6 +15,7 @@ let n = 0; const ok = (m) => console.log("ok", ++n, m);
 assert.equal((await call("/")).status, 200); ok("home page");
 const meta = await (await call("/.well-known/oauth-authorization-server")).json();
 assert.equal(meta.token_endpoint, O + "/token"); ok("auth server metadata");
+assert.equal((await (await call("/.well-known/oauth-authorization-server/mcp")).json()).registration_endpoint, O + "/register"); ok("auth server metadata at path-suffixed address");
 const prm = await (await call("/.well-known/oauth-protected-resource/mcp")).json();
 assert.equal(prm.resource, O + "/mcp"); ok("protected resource metadata");
 
@@ -65,6 +66,37 @@ assert.ok(t.access_token && t.refresh_token); ok("token exchange");
 assert.equal((await tok({ grant_type: "authorization_code", code: code2, client_id: reg.client_id, redirect_uri: "https://claude.ai/api/mcp/auth_callback", code_verifier: verifier })).status, 400); ok("code works once");
 const t2 = await (await tok({ grant_type: "refresh_token", refresh_token: t.refresh_token, client_id: reg.client_id })).json();
 assert.ok(t2.access_token); assert.equal((await tok({ grant_type: "refresh_token", refresh_token: t.refresh_token })).status, 400); ok("refresh rotates");
+
+// apps that skip /register
+const flow = async (client_id, redirect_uri) => {
+  const v = randomBytes(32).toString("base64url"), ch = createHash("sha256").update(v).digest("base64url");
+  const qq = new URLSearchParams({ client_id, redirect_uri, response_type: "code", code_challenge: ch, code_challenge_method: "S256", state: "s1" });
+  const g = await call("/authorize?" + qq); const html = await g.text();
+  if (!/לתת גישה/.test(html)) return { refused: true, html };
+  const f = new FormData(); for (const [k, val] of qq) f.set(k, val); f.set("password", "correct horse 7"); f.set("decision", "allow");
+  const r2 = await call("/authorize", { method: "POST", body: f });
+  const cd = new URL(r2.headers.get("Location")).searchParams.get("code");
+  return { html, tok: await (await tok({ grant_type: "authorization_code", code: cd, client_id, redirect_uri, code_verifier: v })).json() };
+};
+assert.match((await flow(reg.client_id, "https://evil.example/cb")).html, /לא מוכר/); ok("registered client: other redirect refused");
+let adhoc = await flow("muse-app", "https://muse.example/oauth/callback");
+assert.ok(adhoc.tok.access_token); assert.match(adhoc.html, /muse\.example/); ok("unknown client id without /register works, consent shows its host");
+assert.match((await flow("muse-app", "https://evil.example/cb")).html, /לא מוכר/); ok("ad-hoc client: redirect pinned after first use");
+assert.match((await flow("x", "javascript:alert(1)")).html, /לא מוכר/); ok("ad-hoc client: bad redirect refused");
+assert.ok((await (await call("/.well-known/oauth-authorization-server")).json()).client_id_metadata_document_supported); ok("metadata says CIMD supported");
+if (!BASE) {
+  const DOC = "https://app.example/oauth/client.json";
+  const realFetch = globalThis.fetch;
+  let docBody = { client_id: DOC, client_name: "Muse", redirect_uris: ["https://app.example/cb"] };
+  globalThis.fetch = async (u) => (String(u) === DOC || String(u).includes("app2.example")) ? new Response(JSON.stringify(docBody), { headers: { "Content-Type": "application/json" } }) : new Response("no", { status: 404 });
+  let c = await flow(DOC, "https://app.example/cb");
+  assert.ok(c.tok.access_token); assert.match(c.html, /Muse/); ok("CIMD client works");
+  assert.match((await flow(DOC, "https://evil.example/cb")).html, /לא מוכר/); ok("CIMD: redirect not in document refused");
+  docBody = { client_id: "https://other.example/c.json", redirect_uris: ["https://evil.example/cb"] };
+  assert.match((await flow("https://app2.example/c.json", "https://evil.example/cb")).html, /לא מוכר/); ok("CIMD: client_id mismatch refused");
+  assert.match((await flow("https://missing.example/c.json", "https://x.example/cb")).html, /לא מוכר/); ok("CIMD: unreachable document refused");
+  globalThis.fetch = realFetch;
+}
 
 // MCP
 const mcp = async (method, params, token = t2.access_token, id = 1) => (await jpost("/mcp", { jsonrpc: "2.0", id, method, params }, token)).json();

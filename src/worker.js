@@ -4,7 +4,7 @@
 // or can be fixed with a secret named OWNER_PASSWORD.
 // Optional variable TZ (default Asia/Jerusalem) decides what "today" means for the AI tools.
 
-const VERSION = "1.0.0";
+const VERSION = "1.0.1";
 const MCP_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const ACCESS_TTL = 30 * 24 * 3600 * 1000;      // AI access token: 30 days
 const REFRESH_TTL = 365 * 24 * 3600 * 1000;    // refresh token: a year
@@ -325,13 +325,59 @@ async function handleMcp(req, env, origin) {
 function authServerMeta(origin) {
   return { issuer: origin, authorization_endpoint: `${origin}/authorize`, token_endpoint: `${origin}/token`, registration_endpoint: `${origin}/register`,
     response_types_supported: ["code"], grant_types_supported: ["authorization_code", "refresh_token"], code_challenge_methods_supported: ["S256"],
-    token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"], scopes_supported: ["tasks"] };
+    token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"], scopes_supported: ["tasks"],
+    client_id_metadata_document_supported: true };
 }
 function goodRedirect(u) {
   let x; try { x = new URL(u); } catch { return false; }
   if (x.protocol === "https:") return true;
   if (x.protocol === "http:") return x.hostname === "localhost" || x.hostname === "127.0.0.1";
   return !["javascript:", "data:", "file:", "vbscript:", "blob:"].includes(x.protocol); // app schemes like claude:// or cursor://
+}
+
+// Find the app asking for access. Three ways an app can identify itself:
+// 1. it registered through /register (dynamic client registration);
+// 2. its client_id is an https URL of a JSON document describing it (Client ID Metadata Document);
+// 3. it sends a client_id we have never seen and no document: we register it on the spot with the
+//    redirect it asked for. That is no weaker than /register, which anyone can call; the password
+//    on the consent page, which shows where access goes, is the real gate.
+async function resolveClient(env, p) {
+  const id = p.client_id ? String(p.client_id).slice(0, 500) : "";
+  if (!id || !p.redirect_uri || !goodRedirect(p.redirect_uri)) return null;
+  const row = await env.DB.prepare("SELECT * FROM clients WHERE id = ?").bind(id).first();
+  if (/^https:\/\//i.test(id)) {
+    const fresh = row && now() - row.created < 24 * 3600 * 1000;
+    if (fresh && JSON.parse(row.redirect_uris).includes(p.redirect_uri)) return row;
+    const doc = await fetchClientDoc(id);
+    if (!doc) return null;
+    const uris = doc.redirect_uris.map(String).filter(goodRedirect);
+    if (!uris.includes(p.redirect_uri)) return null;
+    const name = String(doc.client_name || new URL(id).host).slice(0, 100);
+    await env.DB.prepare("INSERT INTO clients (id, name, redirect_uris, created) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, redirect_uris = excluded.redirect_uris, created = excluded.created")
+      .bind(id, name, JSON.stringify(uris), now()).run();
+    return { id, name, redirect_uris: JSON.stringify(uris) };
+  }
+  if (row) return JSON.parse(row.redirect_uris).includes(p.redirect_uri) ? row : null;
+  const { n } = await env.DB.prepare("SELECT COUNT(*) AS n FROM clients").first();
+  if (n > 200) return null;
+  await env.DB.prepare("INSERT INTO clients (id, name, redirect_uris, created) VALUES (?, ?, ?, ?)").bind(id, "", JSON.stringify([String(p.redirect_uri)]), now()).run();
+  return { id, name: "", redirect_uris: JSON.stringify([String(p.redirect_uri)]) };
+}
+
+async function fetchClientDoc(url) {
+  let u; try { u = new URL(url); } catch { return null; }
+  if (u.protocol !== "https:" || u.username || u.password || !u.pathname || u.pathname === "/") return null;
+  try {
+    const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 5000);
+    const r = await fetch(u.toString(), { headers: { Accept: "application/json" }, redirect: "manual", signal: ctl.signal });
+    clearTimeout(t);
+    if (!r.ok) return null;
+    const text = await r.text();
+    if (text.length > 10000) return null;
+    const doc = JSON.parse(text);
+    if (!doc || doc.client_id !== url || !Array.isArray(doc.redirect_uris) || !doc.redirect_uris.length) return null;
+    return doc;
+  } catch { return null; }
 }
 
 async function handleRegister(req, env) {
@@ -374,9 +420,9 @@ button{width:100%;font-size:17px;padding:12px;border:0;border-radius:12px;backgr
 
 async function handleAuthorize(req, env, url) {
   const p = req.method === "POST" ? Object.fromEntries(await req.formData()) : Object.fromEntries(url.searchParams);
-  if (!(await isClaimed(env))) return page("Ticked", "<h1>השרת עוד לא הוגדר</h1><p>קודם מחברים את אפליקציית Ticked בטלפון ובוחרים סיסמה (הגדרות ← חשבון). אחר כך מוסיפים את המחבר.</p>");
-  const client = p.client_id ? await env.DB.prepare("SELECT * FROM clients WHERE id = ?").bind(p.client_id).first() : null;
-  if (!client) return page("שגיאה", "<h1>חיבור לא מוכר</h1><p>האפליקציה שביקשה גישה לא נרשמה בשרת. נסה להוסיף את המחבר מחדש.</p>");
+  if (!(await isClaimed(env))) return page("Ticked", "<h1>השרת עוד לא הוגדר</h1><p>קודם פותחים את כתובת השרת בדפדפן ובוחרים סיסמה. אחר כך מוסיפים את המחבר.</p>");
+  const client = await resolveClient(env, p);
+  if (!client) return page("שגיאה", "<h1>חיבור לא מוכר</h1><p>האפליקציה שביקשה גישה לא הזדהתה כמו שצריך, אז לא ניתנה גישה. נסה להוסיף את המחבר מחדש.</p>");
   const uris = JSON.parse(client.redirect_uris);
   if (!uris.includes(p.redirect_uri)) return page("שגיאה", "<h1>כתובת חזרה לא תואמת</h1><p>הבקשה לא תואמת את מה שנרשם. לא ניתנה גישה.</p>");
   const back = (params) => { const u = new URL(p.redirect_uri); for (const [k, v] of Object.entries(params)) if (v !== undefined) u.searchParams.set(k, v); return Response.redirect(u.toString(), 302); };
@@ -437,7 +483,7 @@ export default {
     try {
       if (path === "/" && !(await isClaimed(env))) return setupPage(origin, "", env);
       if (path === "/") return page("Ticked", `<h1>שרת Ticked פועל ✓</h1><p>כתובת לאפליקציה: <code>${esc(origin)}</code></p><p>כתובת מחבר ל־Claude או ChatGPT: <code>${esc(origin)}/mcp</code></p><p>גרסה ${VERSION}</p>`);
-      if (path === "/.well-known/oauth-authorization-server" || path === "/.well-known/openid-configuration") return json(authServerMeta(origin));
+      if (path.startsWith("/.well-known/oauth-authorization-server") || path.startsWith("/.well-known/openid-configuration") || path === "/mcp/.well-known/openid-configuration") return json(authServerMeta(origin));
       if (path.startsWith("/.well-known/oauth-protected-resource")) return json({ resource: `${origin}/mcp`, authorization_servers: [origin], scopes_supported: ["tasks"], bearer_methods_supported: ["header"], resource_name: "Ticked" });
       if (path === "/register" && req.method === "POST") return await handleRegister(req, env);
       if (path === "/authorize") return await handleAuthorize(req, env, url);
