@@ -1,0 +1,16 @@
+{
+  "name": "ticked-server",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node test/run.mjs",
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev"
+  },
+  "dependencies": {
+    "wrangler": "^4.177.0"
+  },
+  "devDependencies": {
+    "wrangler": "^4.177.0"
+  }
+}
