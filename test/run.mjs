@@ -111,4 +111,12 @@ if (!BASE) {
   assert.equal((await c2("/api/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: "web pass 123" }) })).status, 200); ok("login with web-set password");
   assert.match(await (await c2("/setup", { method: "POST", body: mkForm({ password: "other pass 1", password2: "other pass 1" }) })).text(), /כבר נקבעה/); ok("second setup refused");
 }
+if (!BASE) {
+  const env3 = { DB: makeD1(), TZ: "Asia/Jerusalem", SETUP_CODE: "abc-123-xyz" };
+  const c3 = (path, init = {}) => worker.fetch(new Request(O + path, init), env3);
+  assert.match(await (await c3("/")).text(), /name="setup_code"/); ok("setup code field shown");
+  assert.match(await (await c3("/setup", { method: "POST", body: mkForm({ setup_code: "wrong", password: "pass word 9", password2: "pass word 9" }) })).text(), /שגוי/); ok("wrong setup code refused");
+  assert.equal((await c3("/api/claim", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: "pass word 9" }) })).status, 403); ok("claim without code refused");
+  assert.match(await (await c3("/setup", { method: "POST", body: mkForm({ setup_code: "abc-123-xyz", password: "pass word 9", password2: "pass word 9" }) })).text(), /נשמרה/); ok("right setup code accepted");
+}
 console.log("ALL", n, "PASSED");

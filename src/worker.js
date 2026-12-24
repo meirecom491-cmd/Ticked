@@ -345,17 +345,21 @@ async function handleRegister(req, env) {
   return json({ client_id: id, client_name: b.client_name, redirect_uris: uris, token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], client_id_issued_at: Math.floor(now() / 1000) }, 201);
 }
 
-async function claimPassword(env, pw) {
+async function claimPassword(env, pw, code) {
   if (await isClaimed(env)) return "already_set";
+  if (env.SETUP_CODE) {
+    if (await tooManyFails(env.DB)) return "locked";
+    if (!code || !(await sameSecret(String(code).trim(), String(env.SETUP_CODE).trim()))) { await env.DB.prepare("INSERT INTO fails (at) VALUES (?)").bind(now()).run(); return "bad_code"; }
+  }
   if (pw.length < 8) return "short_password";
   const salt = randomToken(16), h = await pbkdf2(pw, salt);
   await env.DB.prepare("INSERT INTO meta (k, v) VALUES ('pw', ?) ON CONFLICT(k) DO NOTHING").bind(salt + "$" + h).run();
   const stored = await storedPassword(env.DB);
   return stored && stored === salt + "$" + h ? "ok" : "already_set";
 }
-function setupPage(origin, err) {
-  return page("Ticked", `<h1>הגדרת שרת Ticked</h1><p>בחר סיסמה לשרת. היא תשמש לחיבור האפליקציה ולאישור חיבורי AI. מי שקובע ראשון את הסיסמה הוא הבעלים, אז כדאי לעשות את זה עכשיו.</p>
-${err ? `<p class="err">${esc(err)}</p>` : ""}<form method="post" action="/setup"><input type="password" name="password" placeholder="סיסמה (8 תווים לפחות)" autocomplete="new-password" required minlength="8">
+function setupPage(origin, err, env) {
+  return page("Ticked", `<h1>הגדרת שרת Ticked</h1><p>בחר סיסמה לשרת. היא תשמש לחיבור האפליקציה ולאישור חיבורי AI.${env && env.SETUP_CODE ? " צריך גם את קוד ההגדרה שקיבלת." : " מי שקובע ראשון את הסיסמה הוא הבעלים, אז כדאי לעשות את זה עכשיו."}</p>
+${err ? `<p class="err">${esc(err)}</p>` : ""}<form method="post" action="/setup">${env && env.SETUP_CODE ? '<input name="setup_code" placeholder="קוד הגדרה" autocomplete="off" required>' : ""}<input type="password" name="password" placeholder="סיסמה (8 תווים לפחות)" autocomplete="new-password" required minlength="8">
 <input type="password" name="password2" placeholder="שוב את אותה סיסמה" autocomplete="new-password" required minlength="8"><button type="submit">שמור סיסמה</button></form>`);
 }
 function page(title, body) {
@@ -431,7 +435,7 @@ export default {
     await ensureSchema(env.DB);
     const path = url.pathname.replace(/\/+$/, "") || "/";
     try {
-      if (path === "/" && !(await isClaimed(env))) return setupPage(origin, "");
+      if (path === "/" && !(await isClaimed(env))) return setupPage(origin, "", env);
       if (path === "/") return page("Ticked", `<h1>שרת Ticked פועל ✓</h1><p>כתובת לאפליקציה: <code>${esc(origin)}</code></p><p>כתובת מחבר ל־Claude או ChatGPT: <code>${esc(origin)}/mcp</code></p><p>גרסה ${VERSION}</p>`);
       if (path === "/.well-known/oauth-authorization-server" || path === "/.well-known/openid-configuration") return json(authServerMeta(origin));
       if (path.startsWith("/.well-known/oauth-protected-resource")) return json({ resource: `${origin}/mcp`, authorization_servers: [origin], scopes_supported: ["tasks"], bearer_methods_supported: ["header"], resource_name: "Ticked" });
@@ -442,16 +446,18 @@ export default {
       if (path === "/api/claim" && req.method === "POST") {
         // first connection from the app: the owner chooses the password. Works once.
         const b = await req.json().catch(() => ({}));
-        const r = await claimPassword(env, String(b.password || ""));
-        if (r !== "ok") return json({ error: r }, r === "short_password" ? 400 : 409);
+        const r = await claimPassword(env, String(b.password || ""), b.setup_code);
+        if (r !== "ok") return json({ error: r }, r === "short_password" ? 400 : r === "bad_code" ? 403 : r === "locked" ? 429 : 409);
         return json({ token: await issueToken(env.DB, "app", "app", 10 * 365 * 24 * 3600 * 1000), version: VERSION });
       }
       if (path === "/setup" && req.method === "POST") {
         const f = Object.fromEntries(await req.formData());
         const pw = String(f.password || "");
-        if (pw !== String(f.password2 || "")) return setupPage(origin, "שתי הסיסמאות לא זהות.");
-        const r = await claimPassword(env, pw);
-        if (r === "short_password") return setupPage(origin, "הסיסמה צריכה להיות באורך 8 תווים לפחות.");
+        if (pw !== String(f.password2 || "")) return setupPage(origin, "שתי הסיסמאות לא זהות.", env);
+        const r = await claimPassword(env, pw, f.setup_code);
+        if (r === "bad_code") return setupPage(origin, "קוד ההגדרה שגוי.", env);
+        if (r === "locked") return setupPage(origin, "יותר מדי ניסיונות. נסה שוב בעוד רבע שעה.", env);
+        if (r === "short_password") return setupPage(origin, "הסיסמה צריכה להיות באורך 8 תווים לפחות.", env);
         if (r !== "ok") return page("Ticked", "<h1>הסיסמה כבר נקבעה</h1><p>לשרת הזה כבר יש סיסמה.</p>");
         return page("Ticked", `<h1>הסיסמה נשמרה ✓</h1><p>השרת מוכן. באפליקציה מתחברים עם הכתובת <code>${esc(origin)}</code> והסיסמה הזו, וב־Claude או ב־ChatGPT מוסיפים מחבר עם הכתובת <code>${esc(origin)}/mcp</code>.</p>`);
       }

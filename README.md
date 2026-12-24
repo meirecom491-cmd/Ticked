@@ -5,7 +5,7 @@ Sync server and AI connector (MCP) for the Ticked Android app. One Cloudflare Wo
 ## What it does
 - `/api/*` — two-way sync for the Ticked app (tasks, lists, habits, focus, countdowns).
 - `/mcp` — remote MCP connector with OAuth, for Claude and ChatGPT. Tools: list lists, list/search/get tasks, create, update, complete, reopen, move date. No delete tool.
-- The owner password is chosen on the server's own page (or from the app) the first time (salted PBKDF2 in D1). Optionally fix it with a secret `OWNER_PASSWORD`.
+- The owner password is chosen on the server's own page (or from the app) the first time. Set a secret `SETUP_CODE` so only someone with that code can choose it. (salted PBKDF2 in D1). Optionally fix it with a secret `OWNER_PASSWORD`.
 
 ## Setup on Cloudflare
 1. Workers & Pages → Create → Import a repository → pick this repo → project name `ticked` → Deploy. Wrangler creates the D1 database `ticked` by itself on the first deploy.
