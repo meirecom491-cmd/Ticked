@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 
 const BASE = process.env.BASE;
+const mkForm = (o) => { const f = new FormData(); for (const [k, v] of Object.entries(o)) f.set(k, v); return f; };
 const env = { DB: makeD1(), TZ: "Asia/Jerusalem" };
 const O = BASE || "https://ticked.example.workers.dev";
 const call = BASE ? (path, init = {}) => fetch(O + path, { redirect: "manual", ...init }) : (path, init = {}) => worker.fetch(new Request(O + path, init), env);
@@ -19,6 +20,8 @@ assert.equal(prm.resource, O + "/mcp"); ok("protected resource metadata");
 
 // claim: first app connection sets the password, once
 assert.equal((await (await call("/api/info")).json()).claimed, false); ok("unclaimed at start");
+assert.match(await (await call("/")).text(), /name="password2"/); ok("setup form shown while unclaimed");
+assert.match(await (await call("/setup", { method: "POST", body: mkForm({ password: "abcdefgh1", password2: "different1" }) })).text(), /לא זהות/); ok("setup mismatch refused");
 assert.equal((await jpost("/api/claim", { password: "short" })).status, 400); ok("short password refused");
 assert.equal((await jpost("/api/claim", { password: "correct horse 7" })).status, 200); ok("claim sets password");
 assert.equal((await jpost("/api/claim", { password: "attacker pass" })).status, 409); ok("second claim refused");
@@ -101,4 +104,11 @@ await jpost("/api/disconnect-ai", {}, app); assert.equal((await jpost("/mcp", { 
 // lockout
 for (let i = 0; i < 12; i++) await jpost("/api/login", { password: "x" + i });
 assert.equal((await jpost("/api/login", { password: "correct horse 7" })).status, 429); ok("lockout after many wrong passwords");
+if (!BASE) {
+  const env2 = { DB: makeD1(), TZ: "Asia/Jerusalem" };
+  const c2 = (path, init = {}) => worker.fetch(new Request(O + path, init), env2);
+  assert.match(await (await c2("/setup", { method: "POST", body: mkForm({ password: "web pass 123", password2: "web pass 123" }) })).text(), /נשמרה/); ok("setup page saves password");
+  assert.equal((await c2("/api/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: "web pass 123" }) })).status, 200); ok("login with web-set password");
+  assert.match(await (await c2("/setup", { method: "POST", body: mkForm({ password: "other pass 1", password2: "other pass 1" }) })).text(), /כבר נקבעה/); ok("second setup refused");
+}
 console.log("ALL", n, "PASSED");

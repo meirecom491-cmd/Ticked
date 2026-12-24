@@ -34,9 +34,9 @@ async function sameSecret(a, b) {
 }
 
 // ---------------- database ----------------
-let schemaReady = false;
+const schemaReady = new WeakSet();
 async function ensureSchema(db) {
-  if (schemaReady) return;
+  if (schemaReady.has(db)) return;
   await db.batch([
     db.prepare("CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT, seq INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (kind, id))"),
     db.prepare("CREATE INDEX IF NOT EXISTS records_seq ON records (seq)"),
@@ -46,7 +46,7 @@ async function ensureSchema(db) {
     db.prepare("CREATE TABLE IF NOT EXISTS codes (hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL, expires INTEGER NOT NULL)"),
     db.prepare("CREATE TABLE IF NOT EXISTS fails (at INTEGER NOT NULL)"),
   ]);
-  schemaReady = true;
+  schemaReady.add(db);
 }
 
 async function nextSeq(db, n = 1) {
@@ -345,6 +345,19 @@ async function handleRegister(req, env) {
   return json({ client_id: id, client_name: b.client_name, redirect_uris: uris, token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], client_id_issued_at: Math.floor(now() / 1000) }, 201);
 }
 
+async function claimPassword(env, pw) {
+  if (await isClaimed(env)) return "already_set";
+  if (pw.length < 8) return "short_password";
+  const salt = randomToken(16), h = await pbkdf2(pw, salt);
+  await env.DB.prepare("INSERT INTO meta (k, v) VALUES ('pw', ?) ON CONFLICT(k) DO NOTHING").bind(salt + "$" + h).run();
+  const stored = await storedPassword(env.DB);
+  return stored && stored === salt + "$" + h ? "ok" : "already_set";
+}
+function setupPage(origin, err) {
+  return page("Ticked", `<h1>הגדרת שרת Ticked</h1><p>בחר סיסמה לשרת. היא תשמש לחיבור האפליקציה ולאישור חיבורי AI. מי שקובע ראשון את הסיסמה הוא הבעלים, אז כדאי לעשות את זה עכשיו.</p>
+${err ? `<p class="err">${esc(err)}</p>` : ""}<form method="post" action="/setup"><input type="password" name="password" placeholder="סיסמה (8 תווים לפחות)" autocomplete="new-password" required minlength="8">
+<input type="password" name="password2" placeholder="שוב את אותה סיסמה" autocomplete="new-password" required minlength="8"><button type="submit">שמור סיסמה</button></form>`);
+}
 function page(title, body) {
   return new Response(`<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title>
 <style>body{font-family:system-ui,sans-serif;background:#eef0f3;color:#1c2130;margin:0;padding:24px;display:flex;justify-content:center}
@@ -418,7 +431,7 @@ export default {
     await ensureSchema(env.DB);
     const path = url.pathname.replace(/\/+$/, "") || "/";
     try {
-      if (path === "/" && !(await isClaimed(env))) return page("Ticked", `<h1>שרת Ticked מוכן להגדרה</h1><p>פתח את Ticked בטלפון ← הגדרות ← חשבון, הדבק את הכתובת <code>${esc(origin)}</code> ובחר סיסמה. מי שמתחבר ראשון קובע את הסיסמה.</p>`);
+      if (path === "/" && !(await isClaimed(env))) return setupPage(origin, "");
       if (path === "/") return page("Ticked", `<h1>שרת Ticked פועל ✓</h1><p>כתובת לאפליקציה: <code>${esc(origin)}</code></p><p>כתובת מחבר ל־Claude או ChatGPT: <code>${esc(origin)}/mcp</code></p><p>גרסה ${VERSION}</p>`);
       if (path === "/.well-known/oauth-authorization-server" || path === "/.well-known/openid-configuration") return json(authServerMeta(origin));
       if (path.startsWith("/.well-known/oauth-protected-resource")) return json({ resource: `${origin}/mcp`, authorization_servers: [origin], scopes_supported: ["tasks"], bearer_methods_supported: ["header"], resource_name: "Ticked" });
@@ -428,14 +441,19 @@ export default {
       if (path === "/mcp" || path === "/sse") return await handleMcp(req, env, origin);
       if (path === "/api/claim" && req.method === "POST") {
         // first connection from the app: the owner chooses the password. Works once.
-        if (await isClaimed(env)) return json({ error: "already_set" }, 409);
         const b = await req.json().catch(() => ({}));
-        const pw = String(b.password || "");
-        if (pw.length < 8) return json({ error: "short_password" }, 400);
-        const salt = randomToken(16);
-        const res = await env.DB.prepare("INSERT INTO meta (k, v) VALUES ('pw', ?) ON CONFLICT(k) DO NOTHING").bind(salt + "$" + await pbkdf2(pw, salt)).run();
-        if (!(await sameSecret(String((await storedPassword(env.DB)).split("$")[1]), await pbkdf2(pw, salt)))) return json({ error: "already_set" }, 409);
+        const r = await claimPassword(env, String(b.password || ""));
+        if (r !== "ok") return json({ error: r }, r === "short_password" ? 400 : 409);
         return json({ token: await issueToken(env.DB, "app", "app", 10 * 365 * 24 * 3600 * 1000), version: VERSION });
+      }
+      if (path === "/setup" && req.method === "POST") {
+        const f = Object.fromEntries(await req.formData());
+        const pw = String(f.password || "");
+        if (pw !== String(f.password2 || "")) return setupPage(origin, "שתי הסיסמאות לא זהות.");
+        const r = await claimPassword(env, pw);
+        if (r === "short_password") return setupPage(origin, "הסיסמה צריכה להיות באורך 8 תווים לפחות.");
+        if (r !== "ok") return page("Ticked", "<h1>הסיסמה כבר נקבעה</h1><p>לשרת הזה כבר יש סיסמה.</p>");
+        return page("Ticked", `<h1>הסיסמה נשמרה ✓</h1><p>השרת מוכן. באפליקציה מתחברים עם הכתובת <code>${esc(origin)}</code> והסיסמה הזו, וב־Claude או ב־ChatGPT מוסיפים מחבר עם הכתובת <code>${esc(origin)}/mcp</code>.</p>`);
       }
       if (path === "/api/info") return json({ version: VERSION, claimed: await isClaimed(env) });
       if (path === "/api/login" && req.method === "POST") {
