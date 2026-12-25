@@ -106,7 +106,7 @@ assert.equal((await jpost("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" 
 const init = await mcp("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test" } });
 assert.equal(init.result.protocolVersion, "2025-06-18"); ok("initialize");
 assert.equal((await jpost("/mcp", { jsonrpc: "2.0", method: "notifications/initialized" }, t2.access_token)).status, 202); ok("notification 202");
-assert.equal((await mcp("tools/list")).result.tools.length, 9); ok("tools/list");
+assert.equal((await mcp("tools/list")).result.tools.length, 11); ok("tools/list");
 const tool = async (name, args) => { const x = await mcp("tools/call", { name, arguments: args }); return x.result; };
 let x = await tool("list_lists", {}); assert.deepEqual(x.structuredContent.lists.map((l) => l.name), ["כללי", "אישי", "עבודה"]); ok("list_lists");
 x = await tool("list_tasks", { when: "today" }); assert.equal(x.structuredContent.count, 1); assert.equal(x.structuredContent.tasks[0].title, "לשלם חשבון חשמל"); ok("list_tasks today");
@@ -131,6 +131,46 @@ assert.equal(r.changes.length, 0); x = await tool("get_task", { id: 6 }); assert
 // a fresh phone pulls everything (except tombstones as deleted)
 r = await (await jpost("/api/sync", { cursor: 0 }, app)).json();
 assert.equal(r.changes.filter((c) => !c.deleted).length, 5); ok("fresh pull gets all");
+// 1.1.0: first step, waiting, zombies, breakdown, archive
+const iso = (d) => new Date(d * 86400000).toISOString().slice(0, 10);
+x = await tool("create_task", { title: "לסדר מסמכים לרו״ח", due_date: iso(today), first_step: "לפתוח את התיקייה", easy: true, subtasks: ["לאסוף קבלות"] });
+const A = x.structuredContent.created; assert.equal(A.first_step, "לפתוח את התיקייה"); assert.equal(A.easy, true); assert.equal(A.subtasks.length, 1); ok("create with first step, easy, subtasks");
+x = await tool("create_task", { title: "להזמין אריזות", due_date: iso(today) });
+const B = x.structuredContent.created;
+x = await tool("update_task", { id: B.id, waiting_for: A.id }); assert.equal(x.structuredContent.updated.waiting_for.id, A.id); ok("waiting_for set");
+assert.equal((await tool("update_task", { id: A.id, waiting_for: B.id })).isError, true); ok("waiting loop refused");
+let ts = (await tool("list_tasks", { when: "today" })).structuredContent.tasks.map((t) => t.id);
+assert.ok(ts.includes(A.id) && !ts.includes(B.id)); ok("waiting task hidden from today");
+assert.deepEqual((await tool("list_tasks", { when: "waiting" })).structuredContent.tasks.map((t) => t.id), [B.id]); ok("list waiting");
+x = await tool("complete_task", { id: A.id }); assert.deepEqual(x.structuredContent.unblocked.map((u) => u.id), [B.id]); ok("completing frees the waiting task");
+assert.ok((await tool("list_tasks", { when: "today" })).structuredContent.tasks.some((t) => t.id === B.id)); ok("freed task back in today");
+for (let i = 0; i < 3; i++) x = await tool("move_task_date", { id: B.id, days: 1, reason: i ? "heavy" : "someone" });
+assert.equal(x.structuredContent.moved.postponed, 3); assert.equal(x.structuredContent.moved.zombie, true); ok("3 postpones make a zombie");
+assert.deepEqual((await tool("list_tasks", { when: "zombie" })).structuredContent.tasks.map((t) => t.id), [B.id]); ok("list zombies");
+assert.deepEqual((await tool("get_task", { id: B.id })).structuredContent.postpone_reasons, ["תלוי במישהו", "כבד מדי", "כבד מדי"]); ok("postpone reasons kept");
+x = await tool("update_task", { id: B.id, title: "לשלוח וואטסאפ לספק האריזות" }); assert.equal(x.structuredContent.updated.zombie, undefined); ok("rewording clears zombie");
+x = await tool("break_down_task", { id: B.id, steps: ["לפתוח את הצ'אט עם הספק", "לשאול על מחיר ל־500", "להשוות לספק השני"] });
+assert.equal(x.structuredContent.updated.first_step, "לפתוח את הצ'אט עם הספק"); assert.equal(x.structuredContent.updated.subtasks.length, 3); ok("break_down_task");
+x = await tool("archive_task", { id: B.id }); assert.equal(x.structuredContent.archived.status, "won't do"); ok("archive_task");
+// Gemini key on the server
+assert.equal((await (await call("/api/ai", { headers: { Authorization: "Bearer " + app } })).json()).has_key, false); ok("ai: no key yet");
+assert.equal((await jpost("/api/ai/generate", { prompt: "hi" }, app)).status, 409); ok("ai: generate without key refused");
+assert.equal((await jpost("/api/ai/key", { key: "x".repeat(30) })).status, 401); ok("ai: key needs app token");
+if (!BASE) {
+  const realFetch = globalThis.fetch; let sent = null;
+  globalThis.fetch = async (u, init = {}) => {
+    const k = init.headers?.["x-goog-api-key"];
+    if (String(u).includes("/models?")) return new Response("{}", { status: k === "AIzaGOOD_KEY_1234567890" ? 200 : 400 });
+    sent = JSON.parse(init.body); return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"steps":["א","ב"]}' }] } }] }), { status: 200 });
+  };
+  assert.equal((await jpost("/api/ai/key", { key: "AIzaBAD_KEY_12345678901" }, app)).status, 400); ok("ai: bad key refused");
+  assert.equal((await jpost("/api/ai/key", { key: "AIzaGOOD_KEY_1234567890" }, app)).status, 200); ok("ai: key saved");
+  const g = await (await jpost("/api/ai/generate", { system: "s", prompt: "פרק", json: true }, app)).json();
+  assert.equal(g.text, '{"steps":["א","ב"]}'); assert.equal(sent.generationConfig.responseMimeType, "application/json"); assert.equal(sent.systemInstruction.parts[0].text, "s"); ok("ai: generate through the server");
+  assert.ok(!JSON.stringify(await (await call("/api/ai", { headers: { Authorization: "Bearer " + app } })).json()).includes("GOOD_KEY")); ok("ai: key never sent back");
+  assert.equal((await call("/api/ai/key", { method: "DELETE", headers: { Authorization: "Bearer " + app } })).status, 200); ok("ai: key removed");
+  globalThis.fetch = realFetch;
+}
 // disconnect AI
 await jpost("/api/disconnect-ai", {}, app); assert.equal((await jpost("/mcp", { jsonrpc: "2.0", id: 1, method: "ping" }, t2.access_token)).status, 401); ok("disconnect AI revokes tokens");
 // lockout

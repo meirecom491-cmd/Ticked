@@ -4,7 +4,7 @@
 // or can be fixed with a secret named OWNER_PASSWORD.
 // Optional variable TZ (default Asia/Jerusalem) decides what "today" means for the AI tools.
 
-const VERSION = "1.0.1";
+const VERSION = "1.1.0";
 const MCP_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const ACCESS_TTL = 30 * 24 * 3600 * 1000;      // AI access token: 30 days
 const REFRESH_TTL = 365 * 24 * 3600 * 1000;    // refresh token: a year
@@ -158,7 +158,16 @@ function parsePriority(p) {
 }
 
 // ---------------- MCP tools ----------------
-function taskView(t, listsById) {
+// A task is "waiting" while the task it waits for is still open; a "zombie" after 3 postpones,
+// or two weeks in the inbox with no date (both counted from the last time the user dealt with it).
+const ZOMBIE_POSTPONES = 3, ZOMBIE_INBOX_MS = 14 * 86400000;
+const sinceReset = (t) => t.zombieAfter || 0;
+const postponesSince = (t) => (t.postpones || []).filter((p) => (p.at || 0) > sinceReset(t)).length;
+const isZombie = (t) => t.status === 0 && !t.isNote && (postponesSince(t) >= ZOMBIE_POSTPONES ||
+  ((t.listId || 0) === 0 && t.dueDate == null && now() - Math.max(t.createdAt || 0, sinceReset(t)) > ZOMBIE_INBOX_MS));
+const REASONS = { info: "חסר מידע", someone: "תלוי במישהו", heavy: "כבד מדי", mood: "לא בא לי" };
+function taskView(t, listsById, byId) {
+  const dep = t.dependsOn != null && byId ? byId.get(t.dependsOn) : null;
   return {
     id: t.id, title: t.title, description: t.description || undefined,
     list: t.listId ? (listsById.get(t.listId)?.name ?? "רשימה " + t.listId) : "כללי",
@@ -167,7 +176,33 @@ function taskView(t, listsById) {
     status: t.status === 1 ? "done" : t.status === 2 ? "won't do" : "open",
     tags: t.tags?.length ? t.tags : undefined, subtasks: t.subtasks?.length ? t.subtasks.map((s) => (s.done ? "[x] " : "[ ] ") + s.title) : undefined,
     repeats: t.repeat ? true : undefined, is_note: t.isNote || undefined,
+    first_step: t.firstStep || undefined, first_step_started: t.firstStep && t.firstStepDone ? true : undefined,
+    easy: t.easy || undefined, estimate_minutes: t.estimateMin || undefined,
+    waiting_for: dep ? { id: dep.id, title: dep.title, open: dep.status === 0 } : undefined,
+    postponed: postponesSince(t) || undefined, zombie: isZombie(t) || undefined,
   };
+}
+const isWaiting = (t, byId) => t.dependsOn != null && byId.get(t.dependsOn)?.status === 0;
+function applyCommonFields(t, a, byId) {
+  if (a.first_step !== undefined) { const v = String(a.first_step || "").trim(); if (v !== (t.firstStep || "")) { t.firstStep = v; t.firstStepDone = false; } }
+  if (a.easy !== undefined) t.easy = !!a.easy;
+  if (a.estimate_minutes !== undefined) t.estimateMin = a.estimate_minutes ? Math.max(1, Math.round(Number(a.estimate_minutes))) : null;
+  if (a.waiting_for !== undefined) {
+    if (!a.waiting_for) t.dependsOn = null;
+    else {
+      const id = Number(a.waiting_for);
+      if (id === t.id) throw new Error("A task can't wait for itself.");
+      if (!byId.get(id)) throw new Error("No task with id " + id + " to wait for.");
+      let cur = byId.get(id), hops = 0; // no loops
+      while (cur && cur.dependsOn != null && hops++ < 50) { if (cur.dependsOn === t.id) throw new Error("That would make the two tasks wait for each other."); cur = byId.get(cur.dependsOn); }
+      t.dependsOn = id;
+    }
+  }
+}
+function addSteps(t, steps) {
+  let id = Date.now();
+  const clean = (Array.isArray(steps) ? steps : []).map((x) => String(x || "").trim()).filter(Boolean).slice(0, 12);
+  return [...(t.subtasks || []), ...clean.map((title) => ({ id: id++, title, done: false }))];
 }
 function findList(lists, name) {
   if (name === undefined || name === null || name === "") return undefined;
@@ -181,18 +216,21 @@ const activity = (t, text) => [...(t.activity || []), { at: now(), text }];
 
 const TOOLS = [
   { name: "list_lists", description: "List the user's task lists in Ticked, with how many open tasks each has.", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
-  { name: "list_tasks", description: "List tasks from Ticked. Filter by list name and/or by when: today (due today or overdue), tomorrow, week (next 7 days), overdue, nodate, all (all open tasks), done (completed in the last 30 days).",
-    inputSchema: { type: "object", properties: { list: { type: "string", description: "List name, e.g. עבודה. Leave out for all lists." }, when: { type: "string", enum: ["today", "tomorrow", "week", "overdue", "nodate", "all", "done"] }, limit: { type: "integer", minimum: 1, maximum: 500 } } }, annotations: { readOnlyHint: true } },
+  { name: "list_tasks", description: "List tasks from Ticked. Filter by list name and/or by when: today (due today or overdue, without tasks still waiting for another task), tomorrow, week (next 7 days), overdue, nodate, all (all open tasks), waiting (blocked by another open task), zombie (postponed 3 times or stuck two weeks in the inbox), done (completed in the last 30 days).",
+    inputSchema: { type: "object", properties: { list: { type: "string", description: "List name, e.g. עבודה. Leave out for all lists." }, when: { type: "string", enum: ["today", "tomorrow", "week", "overdue", "nodate", "all", "waiting", "zombie", "done"] }, limit: { type: "integer", minimum: 1, maximum: 500 } } }, annotations: { readOnlyHint: true } },
   { name: "search_tasks", description: "Search tasks by words in the title, description, tags or subtasks.", inputSchema: { type: "object", properties: { query: { type: "string" }, include_done: { type: "boolean" } }, required: ["query"] }, annotations: { readOnlyHint: true } },
   { name: "get_task", description: "Get one task by id, with all its details.", inputSchema: { type: "object", properties: { id: { type: "integer" } }, required: ["id"] }, annotations: { readOnlyHint: true } },
   { name: "create_task", description: "Add a new task to Ticked. Dates are YYYY-MM-DD in the user's time zone, times HH:MM (24h).",
-    inputSchema: { type: "object", properties: { title: { type: "string" }, description: { type: "string" }, list: { type: "string", description: "List name; default כללי (inbox)." }, priority: { type: "string", enum: PRI }, due_date: { type: "string" }, due_time: { type: "string" }, tags: { type: "array", items: { type: "string" } } }, required: ["title"] } },
-  { name: "update_task", description: "Change a task's title, description, list, priority, tags, date or time. Send only what changes. Send due_date as an empty string to remove the date.",
-    inputSchema: { type: "object", properties: { id: { type: "integer" }, title: { type: "string" }, description: { type: "string" }, list: { type: "string" }, priority: { type: "string", enum: PRI }, due_date: { type: "string" }, due_time: { type: "string" }, tags: { type: "array", items: { type: "string" } } }, required: ["id"] } },
+    inputSchema: { type: "object", properties: { title: { type: "string" }, description: { type: "string" }, list: { type: "string", description: "List name; default כללי (inbox)." }, priority: { type: "string", enum: PRI }, due_date: { type: "string" }, due_time: { type: "string" }, tags: { type: "array", items: { type: "string" } }, subtasks: { type: "array", items: { type: "string" } }, first_step: { type: "string", description: "A tiny first action of 2-3 minutes that gets the task started, e.g. 'לפתוח את התיקייה ולראות מה חסר'. Empty string removes it." }, easy: { type: "boolean", description: "Quick or easy task; shown in the short-day view." }, estimate_minutes: { type: "integer" }, waiting_for: { type: "integer", description: "Id of a task that must be done first. The task hides from Today until that one is done. 0 removes it." } }, required: ["title"] } },
+  { name: "update_task", description: "Change a task's title, description, list, priority, tags, date, time, first step, easy flag, estimate or what it waits for. Send only what changes. Send due_date as an empty string to remove the date. Rewording a stuck (zombie) task as a clear action clears its zombie mark.",
+    inputSchema: { type: "object", properties: { id: { type: "integer" }, title: { type: "string" }, description: { type: "string" }, list: { type: "string" }, priority: { type: "string", enum: PRI }, due_date: { type: "string" }, due_time: { type: "string" }, tags: { type: "array", items: { type: "string" } }, first_step: { type: "string", description: "A tiny first action of 2-3 minutes that gets the task started, e.g. 'לפתוח את התיקייה ולראות מה חסר'. Empty string removes it." }, easy: { type: "boolean", description: "Quick or easy task; shown in the short-day view." }, estimate_minutes: { type: "integer" }, waiting_for: { type: "integer", description: "Id of a task that must be done first. The task hides from Today until that one is done. 0 removes it." } }, required: ["id"] } },
+  { name: "break_down_task", description: "Break a big or vague task into 3-5 short concrete steps. Make the first step tiny (2-3 minutes, e.g. open the folder and see what's missing); it becomes the task's first step and the steps are added as subtasks. Write the steps in the user's language (Hebrew).",
+    inputSchema: { type: "object", properties: { id: { type: "integer" }, steps: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 8 }, replace_subtasks: { type: "boolean", description: "Remove the existing subtasks first." } }, required: ["id", "steps"] } },
   { name: "complete_task", description: "Mark a task as done. A repeating task moves to its next date when the phone syncs.", inputSchema: { type: "object", properties: { id: { type: "integer" } }, required: ["id"] } },
   { name: "reopen_task", description: "Mark a done task as open again.", inputSchema: { type: "object", properties: { id: { type: "integer" } }, required: ["id"] } },
-  { name: "move_task_date", description: "Move a task to another day: give due_date (YYYY-MM-DD) or days (how many days to push it forward from its current date or from today).",
-    inputSchema: { type: "object", properties: { id: { type: "integer" }, due_date: { type: "string" }, days: { type: "integer" } }, required: ["id"] } },
+  { name: "move_task_date", description: "Move a task to another day: give due_date (YYYY-MM-DD) or days (how many days to push it forward from its current date or from today). Moving it later counts as a postpone; give the reason if the user said why. A zombie task (postponed 3 times) should be reworded, broken down or archived instead, unless the user insists.",
+    inputSchema: { type: "object", properties: { id: { type: "integer" }, due_date: { type: "string" }, days: { type: "integer" }, reason: { type: "string", enum: Object.keys(REASONS), description: "info = missing information, someone = waiting on someone, heavy = too big, mood = don't feel like it." } }, required: ["id"] } },
+  { name: "archive_task", description: "Archive a task the user no longer wants to do (marked won't do, no penalty). Good for zombie tasks.", inputSchema: { type: "object", properties: { id: { type: "integer" } }, required: ["id"] } },
 ];
 
 async function callTool(env, name, a) {
@@ -201,6 +239,9 @@ async function callTool(env, name, a) {
   const listsById = new Map(lists.map((l) => [l.id, l]));
   const today = todayEpochDay(tz);
   const mustTask = async (id) => { const t = await getRecord(db, "tasks", id); if (!t) throw new Error("No task with id " + id); return t; };
+  const allTasks = await getRecords(db, "tasks");
+  const byId = new Map(allTasks.map((t) => [t.id, t]));
+  const view = (t) => taskView(t, listsById, byId);
   const label = env.AI_LABEL || "חיבור AI";
   switch (name) {
     case "list_lists": {
@@ -209,7 +250,7 @@ async function callTool(env, name, a) {
       return { today: dayToIso(today), lists: [{ name: "כללי", open_tasks: count(0) }, ...lists.map((l) => ({ name: l.name, open_tasks: count(l.id) }))] };
     }
     case "list_tasks": case "search_tasks": {
-      let tasks = (await getRecords(db, "tasks")).filter((t) => !t.isNote);
+      let tasks = allTasks.filter((t) => !t.isNote);
       if (name === "search_tasks") {
         const q = String(a.query || "").toLowerCase().trim(); if (!q) throw new Error("query is empty");
         tasks = tasks.filter((t) => (a.include_done || t.status === 0) && [t.title, t.description, ...(t.tags || []), ...(t.subtasks || []).map((s) => s.title)].join(" ").toLowerCase().includes(q));
@@ -221,7 +262,9 @@ async function callTool(env, name, a) {
         else {
           tasks = tasks.filter((t) => t.status === 0);
           const d = (t) => t.dueDate;
-          if (w === "today") tasks = tasks.filter((t) => d(t) != null && d(t) <= today);
+          if (w === "today") tasks = tasks.filter((t) => d(t) != null && d(t) <= today && !isWaiting(t, byId));
+          else if (w === "waiting") tasks = tasks.filter((t) => isWaiting(t, byId));
+          else if (w === "zombie") tasks = tasks.filter(isZombie);
           else if (w === "tomorrow") tasks = tasks.filter((t) => d(t) === today + 1);
           else if (w === "week") tasks = tasks.filter((t) => d(t) != null && d(t) <= today + 7);
           else if (w === "overdue") tasks = tasks.filter((t) => d(t) != null && d(t) < today);
@@ -230,9 +273,9 @@ async function callTool(env, name, a) {
       }
       tasks.sort((x, y) => (x.dueDate ?? 1e9) - (y.dueDate ?? 1e9) || (y.priority || 0) - (x.priority || 0) || (x.dueTime ?? 9999) - (y.dueTime ?? 9999));
       const limit = Math.min(Number(a.limit) || 200, 500);
-      return { today: dayToIso(today), count: tasks.length, tasks: tasks.slice(0, limit).map((t) => taskView(t, listsById)) };
+      return { today: dayToIso(today), count: tasks.length, tasks: tasks.slice(0, limit).map(view) };
     }
-    case "get_task": { const t = await mustTask(a.id); return { ...taskView(t, listsById), comments: t.comments?.map((c) => c.text) }; }
+    case "get_task": { const t = await mustTask(a.id); return { ...view(t), comments: t.comments?.map((c) => c.text), postpone_reasons: (t.postpones || []).map((p) => REASONS[p.reason]).filter(Boolean) }; }
     case "create_task": {
       const title = String(a.title || "").trim(); if (!title) throw new Error("title is empty");
       const seq = await nextSeq(db);
@@ -240,8 +283,10 @@ async function callTool(env, name, a) {
         dueDate: a.due_date ? isoToDay(a.due_date) : null, dueTime: a.due_time ? hmToMin(a.due_time) : null, tags: Array.isArray(a.tags) ? a.tags.map(String) : [],
         status: 0, createdAt: now(), sortOrder: now(), activity: [{ at: now(), text: "נוצרה דרך " + label }] };
       if (t.dueTime != null && t.dueDate == null) t.dueDate = today;
+      applyCommonFields(t, a, byId);
+      if (a.subtasks) t.subtasks = addSteps(t, a.subtasks);
       await putRecord(db, "tasks", t.id, t);
-      return { created: taskView(t, listsById), note: "The task reaches the phone the next time Ticked syncs." };
+      return { created: view(t), note: "The task reaches the phone the next time Ticked syncs." };
     }
     case "update_task": {
       const t = await mustTask(a.id);
@@ -253,9 +298,30 @@ async function callTool(env, name, a) {
       if (a.due_date !== undefined) t.dueDate = a.due_date === "" || a.due_date === null ? null : isoToDay(a.due_date);
       if (a.due_time !== undefined) t.dueTime = a.due_time === "" || a.due_time === null ? null : hmToMin(a.due_time);
       if (t.dueDate == null) { t.dueTime = null; t.endTime = null; }
+      const wasZombie = isZombie(t);
+      applyCommonFields(t, a, byId);
+      if (wasZombie && (a.title !== undefined || a.first_step)) t.zombieAfter = now();
       t.activity = activity(t, "עודכנה דרך " + label);
       await putRecord(db, "tasks", t.id, t);
-      return { updated: taskView(t, listsById) };
+      return { updated: view(t) };
+    }
+    case "break_down_task": {
+      const t = await mustTask(a.id);
+      const steps = (Array.isArray(a.steps) ? a.steps : []).map((x) => String(x || "").trim()).filter(Boolean);
+      if (!steps.length) throw new Error("steps is empty");
+      if (a.replace_subtasks) t.subtasks = [];
+      t.firstStep = steps[0]; t.firstStepDone = false;
+      t.subtasks = addSteps(t, steps);
+      if (isZombie(t)) t.zombieAfter = now();
+      t.activity = activity(t, "פורקה לצעדים דרך " + label);
+      await putRecord(db, "tasks", t.id, t);
+      return { updated: view(t) };
+    }
+    case "archive_task": {
+      const t = await mustTask(a.id);
+      t.status = 2; t.completedAt = now(); t.activity = activity(t, "הועברה לארכיון דרך " + label);
+      await putRecord(db, "tasks", t.id, t);
+      return { archived: view(t) };
     }
     case "complete_task": case "reopen_task": {
       const t = await mustTask(a.id);
@@ -263,16 +329,19 @@ async function callTool(env, name, a) {
       t.status = done ? 1 : 0; t.completedAt = done ? now() : null;
       t.activity = activity(t, (done ? "הושלמה" : "נפתחה מחדש") + " דרך " + label);
       await putRecord(db, "tasks", t.id, t);
-      return { [done ? "completed" : "reopened"]: taskView(t, listsById) };
+      const freed = done ? allTasks.filter((x) => x.status === 0 && x.dependsOn === t.id).map((x) => ({ id: x.id, title: x.title })) : [];
+      return { [done ? "completed" : "reopened"]: view(t), ...(freed.length ? { unblocked: freed, note: "These tasks were waiting for this one and are free now. Offer to schedule them." } : {}) };
     }
     case "move_task_date": {
       const t = await mustTask(a.id);
+      const before = t.dueDate;
       if (a.due_date) t.dueDate = isoToDay(a.due_date);
       else if (Number.isInteger(a.days)) t.dueDate = Math.max(today, t.dueDate ?? today) + a.days;
       else throw new Error("Give due_date or days.");
+      if (before != null && t.dueDate > before && t.status === 0) t.postpones = [...(t.postpones || []), { at: now(), reason: REASONS[a.reason] ? a.reason : "" }];
       t.activity = activity(t, "הוזזה ל־" + dayToIso(t.dueDate) + " דרך " + label);
       await putRecord(db, "tasks", t.id, t);
-      return { moved: taskView(t, listsById) };
+      return { moved: view(t) };
     }
   }
   throw new Error("Unknown tool: " + name);
@@ -294,7 +363,7 @@ async function handleMcp(req, env, origin) {
         const asked = m.params?.protocolVersion;
         return ok({ protocolVersion: MCP_VERSIONS.includes(asked) ? asked : MCP_VERSIONS[0], capabilities: { tools: { listChanged: false } },
           serverInfo: { name: "ticked", title: "Ticked", version: VERSION },
-          instructions: "Ticked is the user's personal task app (Hebrew). Dates are YYYY-MM-DD in the user's time zone. Look tasks up with list_tasks or search_tasks before changing them, and use the task id." });
+          instructions: "Ticked is the user's personal task app (Hebrew). Dates are YYYY-MM-DD in the user's time zone. Look tasks up with list_tasks or search_tasks before changing them, and use the task id. Ticked fights procrastination: when the user wants to break a task down, use break_down_task with a tiny 2-3 minute first step; tasks marked zombie were postponed again and again, so suggest rewording them as a clear action, keeping only the next step, or archiving them." });
       }
       case "ping": return ok({});
       case "tools/list": return ok({ tools: TOOLS });
@@ -471,6 +540,43 @@ async function handleToken(req, env) {
   return fail("unsupported_grant_type");
 }
 
+// ---------------- Gemini (the owner's own Google AI Studio key, kept on this server) ----------------
+const GEMINI = "https://generativelanguage.googleapis.com/v1beta";
+const geminiKey = async (db) => (await db.prepare("SELECT v FROM meta WHERE k = 'gemini_key'").first())?.v || null;
+async function handleAi(req, env, what) {
+  const db = env.DB;
+  if (what === "status") return json({ has_key: !!(await geminiKey(db)) });
+  if (what === "key") {
+    if (req.method === "DELETE") { await db.prepare("DELETE FROM meta WHERE k = 'gemini_key'").run(); return json({ ok: true }); }
+    if (req.method !== "POST") return json({ error: "method" }, 405);
+    const b = await req.json().catch(() => ({}));
+    const key = String(b.key || "").trim();
+    if (key.length < 20 || key.length > 200 || /\s/.test(key)) return json({ error: "bad_key" }, 400);
+    const r = await fetch(`${GEMINI}/models?pageSize=1`, { headers: { "x-goog-api-key": key } }).catch(() => null);
+    if (!r) return json({ error: "unreachable" }, 502);
+    if (r.status === 400 || r.status === 401 || r.status === 403) return json({ error: "bad_key" }, 400);
+    if (!r.ok) return json({ error: "gemini_" + r.status }, 502);
+    await db.prepare("INSERT INTO meta (k, v) VALUES ('gemini_key', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").bind(key).run();
+    return json({ ok: true });
+  }
+  // generate: { system, prompt, json, model }
+  const key = await geminiKey(db);
+  if (!key) return json({ error: "no_key" }, 409);
+  const b = await req.json().catch(() => ({}));
+  const prompt = String(b.prompt || "").slice(0, 30000), system = String(b.system || "").slice(0, 5000);
+  if (!prompt) return json({ error: "empty" }, 400);
+  const model = /^[\w.-]{1,60}$/.test(String(b.model || "")) ? b.model : "gemini-2.5-flash";
+  const body = { contents: [{ role: "user", parts: [{ text: prompt }] }] };
+  if (system) body.systemInstruction = { parts: [{ text: system }] };
+  if (b.json) body.generationConfig = { responseMimeType: "application/json" };
+  const r = await fetch(`${GEMINI}/models/${encodeURIComponent(model)}:generateContent`, { method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": key }, body: JSON.stringify(body) }).catch(() => null);
+  if (!r) return json({ error: "unreachable" }, 502);
+  if (!r.ok) return json({ error: r.status === 429 ? "quota" : r.status === 404 ? "model" : (r.status === 400 || r.status === 403) ? "bad_key" : "gemini_" + r.status }, r.status === 429 ? 429 : 502);
+  const out = await r.json().catch(() => ({}));
+  const text = (out.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("");
+  return json({ text });
+}
+
 // ---------------- router ----------------
 export default {
   async fetch(req, env) {
@@ -521,6 +627,9 @@ export default {
         if (path === "/api/sync" && req.method === "POST") return await handleSync(req, env);
         if (path === "/api/logout" && req.method === "POST") { await env.DB.prepare("DELETE FROM tokens WHERE hash = ?").bind(t.hash).run(); return json({ ok: true }); }
         if (path === "/api/disconnect-ai" && req.method === "POST") { await env.DB.prepare("DELETE FROM tokens WHERE kind IN ('access','refresh')").run(); return json({ ok: true }); }
+        if (path === "/api/ai") return await handleAi(req, env, "status");
+        if (path === "/api/ai/key") return await handleAi(req, env, "key");
+        if (path === "/api/ai/generate" && req.method === "POST") return await handleAi(req, env, "generate");
         if (path === "/api/status") return json({ version: VERSION, records: (await env.DB.prepare("SELECT COUNT(*) AS n FROM records WHERE deleted = 0").first()).n });
       }
       return json({ error: "not_found" }, 404);
