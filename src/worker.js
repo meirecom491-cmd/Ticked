@@ -4,7 +4,8 @@
 // or can be fixed with a secret named OWNER_PASSWORD.
 // Optional variable TZ (default Asia/Jerusalem) decides what "today" means for the AI tools.
 
-const VERSION = "1.1.0";
+const VERSION = "1.2.0";
+const OWNER = "owner"; // the person who set the server up; their data came from before accounts existed
 const MCP_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const ACCESS_TTL = 30 * 24 * 3600 * 1000;      // AI access token: 30 days
 const REFRESH_TTL = 365 * 24 * 3600 * 1000;    // refresh token: a year
@@ -35,18 +36,41 @@ async function sameSecret(a, b) {
 
 // ---------------- database ----------------
 const schemaReady = new WeakSet();
+async function columns(db, table) {
+  const { results } = await db.prepare(`PRAGMA table_info(${table})`).all();
+  return results.map((r) => r.name);
+}
 async function ensureSchema(db) {
   if (schemaReady.has(db)) return;
   await db.batch([
-    db.prepare("CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT, seq INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (kind, id))"),
-    db.prepare("CREATE INDEX IF NOT EXISTS records_seq ON records (seq)"),
+    db.prepare("CREATE TABLE IF NOT EXISTS records (uid TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT, seq INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (uid, kind, id))"),
     db.prepare("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)"),
-    db.prepare("CREATE TABLE IF NOT EXISTS tokens (hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT, expires INTEGER NOT NULL, created INTEGER NOT NULL)"),
+    db.prepare("CREATE TABLE IF NOT EXISTS tokens (hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT, expires INTEGER NOT NULL, created INTEGER NOT NULL, uid TEXT NOT NULL DEFAULT 'owner')"),
     db.prepare("CREATE TABLE IF NOT EXISTS clients (id TEXT PRIMARY KEY, name TEXT, redirect_uris TEXT NOT NULL, created INTEGER NOT NULL)"),
-    db.prepare("CREATE TABLE IF NOT EXISTS codes (hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL, expires INTEGER NOT NULL)"),
-    db.prepare("CREATE TABLE IF NOT EXISTS fails (at INTEGER NOT NULL)"),
+    db.prepare("CREATE TABLE IF NOT EXISTS codes (hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL, expires INTEGER NOT NULL, uid TEXT NOT NULL DEFAULT 'owner')"),
+    db.prepare("CREATE TABLE IF NOT EXISTS fails (at INTEGER NOT NULL, who TEXT NOT NULL DEFAULT '')"),
+    db.prepare("CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT UNIQUE, name TEXT, pw TEXT, google_sub TEXT UNIQUE, gemini_key TEXT, created INTEGER NOT NULL)"),
+    db.prepare("CREATE TABLE IF NOT EXISTS invites (hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, created INTEGER NOT NULL)"),
   ]);
+  await migrate(db);
+  await db.prepare("CREATE INDEX IF NOT EXISTS records_useq ON records (uid, seq)").run();
   schemaReady.add(db);
+}
+// Before 1.2.0 the server had one person and no accounts. Their rows move under the owner's account,
+// in one transaction: if any step fails, nothing changes and the old table stays as it was.
+async function migrate(db) {
+  if (!(await columns(db, "records")).includes("uid")) {
+    await db.batch([
+      db.prepare("CREATE TABLE records_v2 (uid TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT, seq INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (uid, kind, id))"),
+      db.prepare("INSERT INTO records_v2 (uid, kind, id, data, seq, deleted) SELECT 'owner', kind, id, data, seq, deleted FROM records"),
+      db.prepare("DROP TABLE records"),
+      db.prepare("ALTER TABLE records_v2 RENAME TO records"),
+      db.prepare("INSERT INTO meta (k, v) VALUES ('migrated_1_2', ?) ON CONFLICT(k) DO NOTHING").bind(String(now())),
+    ]);
+  }
+  for (const [table, col] of [["tokens", "uid TEXT NOT NULL DEFAULT 'owner'"], ["codes", "uid TEXT NOT NULL DEFAULT 'owner'"], ["fails", "who TEXT NOT NULL DEFAULT ''"]]) {
+    if (!(await columns(db, table)).includes(col.split(" ")[0])) await db.prepare(`ALTER TABLE ${table} ADD COLUMN ${col}`).run();
+  }
 }
 
 async function nextSeq(db, n = 1) {
@@ -55,11 +79,12 @@ async function nextSeq(db, n = 1) {
 }
 
 // login protection: at most 10 wrong passwords in 15 minutes
-async function tooManyFails(db) {
+async function tooManyFails(db, who = OWNER) {
   await db.prepare("DELETE FROM fails WHERE at < ?").bind(now() - 15 * 60 * 1000).run();
-  const r = await db.prepare("SELECT COUNT(*) AS n FROM fails").first();
+  const r = await db.prepare("SELECT COUNT(*) AS n FROM fails WHERE who = ?").bind(who).first();
   return r.n >= 10;
 }
+const addFail = (db, who = OWNER) => db.prepare("INSERT INTO fails (at, who) VALUES (?, ?)").bind(now(), who).run();
 async function pbkdf2(password, salt) {
   const key = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
   return hex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: enc.encode(salt), iterations: 5000 }, key, 256));
@@ -71,15 +96,31 @@ async function checkPassword(env, password) {
   if (password && env.OWNER_PASSWORD && await sameSecret(password, env.OWNER_PASSWORD)) return "ok";
   const pw = !env.OWNER_PASSWORD && password ? await storedPassword(env.DB) : null;
   if (pw) { const [salt, h] = pw.split("$"); if (await sameSecret(await pbkdf2(password, salt), h)) return "ok"; }
-  await env.DB.prepare("INSERT INTO fails (at) VALUES (?)").bind(now()).run();
+  await addFail(env.DB);
+  return "bad";
+}
+const hashPw = async (pw) => { const salt = randomToken(16); return salt + "$" + await pbkdf2(pw, salt); };
+const normEmail = (e) => String(e || "").trim().toLowerCase();
+const goodEmail = (e) => /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/.test(e);
+const userRow = (db, id) => db.prepare("SELECT * FROM users WHERE id = ?").bind(id).first();
+/** Signs in with an email and password. The owner can also sign in by email once they linked one. Returns a user id, "locked" or "bad". */
+async function checkEmailLogin(env, email, password) {
+  const e = normEmail(email);
+  if (await tooManyFails(env.DB, "e:" + e)) return "locked";
+  const u = e ? await env.DB.prepare("SELECT * FROM users WHERE email = ?").bind(e).first() : null;
+  if (u && u.id === OWNER) { const r = await checkPassword(env, password); return r === "ok" ? OWNER : r; }
+  if (u && u.pw && password) { const [salt, h] = u.pw.split("$"); if (await sameSecret(await pbkdf2(String(password), salt), h)) return u.id; }
+  await addFail(env.DB, "e:" + e);
   return "bad";
 }
 
-async function issueToken(db, kind, clientId, ttl) {
+async function issueToken(db, kind, clientId, ttl, uid = OWNER) {
   const t = randomToken();
-  await db.prepare("INSERT INTO tokens (hash, kind, client_id, expires, created) VALUES (?, ?, ?, ?, ?)").bind(await sha256(t), kind, clientId, now() + ttl, now()).run();
+  await db.prepare("INSERT INTO tokens (hash, kind, client_id, expires, created, uid) VALUES (?, ?, ?, ?, ?, ?)").bind(await sha256(t), kind, clientId, now() + ttl, now(), uid).run();
   return t;
 }
+const APP_TTL = 10 * 365 * 24 * 3600 * 1000;
+const appToken = (db, uid) => issueToken(db, "app", "app", APP_TTL, uid);
 async function tokenRow(db, token, kinds) {
   if (!token) return null;
   const r = await db.prepare("SELECT * FROM tokens WHERE hash = ?").bind(await sha256(token)).first();
@@ -89,23 +130,23 @@ async function tokenRow(db, token, kinds) {
 const bearer = (req) => (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
 
 // ---------------- records ----------------
-async function getRecords(db, kind) {
-  const { results } = await db.prepare("SELECT id, data FROM records WHERE kind = ? AND deleted = 0").bind(kind).all();
+async function getRecords(db, uid, kind) {
+  const { results } = await db.prepare("SELECT id, data FROM records WHERE uid = ? AND kind = ? AND deleted = 0").bind(uid, kind).all();
   return results.map((r) => JSON.parse(r.data));
 }
-async function getRecord(db, kind, id) {
-  const r = await db.prepare("SELECT data FROM records WHERE kind = ? AND id = ? AND deleted = 0").bind(kind, String(id)).first();
+async function getRecord(db, uid, kind, id) {
+  const r = await db.prepare("SELECT data FROM records WHERE uid = ? AND kind = ? AND id = ? AND deleted = 0").bind(uid, kind, String(id)).first();
   return r ? JSON.parse(r.data) : null;
 }
-async function putRecord(db, kind, id, data) {
+async function putRecord(db, uid, kind, id, data) {
   const seq = await nextSeq(db);
-  await db.prepare("INSERT INTO records (kind, id, data, seq, deleted) VALUES (?1, ?2, ?3, ?4, 0) ON CONFLICT(kind, id) DO UPDATE SET data = ?3, seq = ?4, deleted = 0")
-    .bind(kind, String(id), JSON.stringify(data), seq).run();
+  await db.prepare("INSERT INTO records (uid, kind, id, data, seq, deleted) VALUES (?5, ?1, ?2, ?3, ?4, 0) ON CONFLICT(uid, kind, id) DO UPDATE SET data = ?3, seq = ?4, deleted = 0")
+    .bind(kind, String(id), JSON.stringify(data), seq, uid).run();
   return seq;
 }
 
 // ---------------- sync API for the app ----------------
-async function handleSync(req, env) {
+async function handleSync(req, env, uid) {
   const body = await req.json().catch(() => null);
   if (!body || typeof body !== "object") return json({ error: "bad_request" }, 400);
   const cursor = Number(body.cursor) || 0;
@@ -121,12 +162,12 @@ async function handleSync(req, env) {
       seq++;
       const id = String(c.id);
       pushed.add(c.kind + ":" + id + ":" + seq);
-      if (c.deleted) stmts.push(env.DB.prepare("INSERT INTO records (kind, id, data, seq, deleted) VALUES (?1, ?2, NULL, ?3, 1) ON CONFLICT(kind, id) DO UPDATE SET data = NULL, seq = ?3, deleted = 1").bind(c.kind, id, seq));
-      else stmts.push(env.DB.prepare("INSERT INTO records (kind, id, data, seq, deleted) VALUES (?1, ?2, ?3, ?4, 0) ON CONFLICT(kind, id) DO UPDATE SET data = ?3, seq = ?4, deleted = 0").bind(c.kind, id, JSON.stringify(c.data), seq));
+      if (c.deleted) stmts.push(env.DB.prepare("INSERT INTO records (uid, kind, id, data, seq, deleted) VALUES (?4, ?1, ?2, NULL, ?3, 1) ON CONFLICT(uid, kind, id) DO UPDATE SET data = NULL, seq = ?3, deleted = 1").bind(c.kind, id, seq, uid));
+      else stmts.push(env.DB.prepare("INSERT INTO records (uid, kind, id, data, seq, deleted) VALUES (?5, ?1, ?2, ?3, ?4, 0) ON CONFLICT(uid, kind, id) DO UPDATE SET data = ?3, seq = ?4, deleted = 0").bind(c.kind, id, JSON.stringify(c.data), seq, uid));
     }
     for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
   }
-  const { results } = await env.DB.prepare("SELECT kind, id, data, seq, deleted FROM records WHERE seq > ? ORDER BY seq").bind(cursor).all();
+  const { results } = await env.DB.prepare("SELECT kind, id, data, seq, deleted FROM records WHERE uid = ? AND seq > ? ORDER BY seq").bind(uid, cursor).all();
   const out = results.filter((r) => !pushed.has(r.kind + ":" + r.id + ":" + r.seq))
     .map((r) => ({ kind: r.kind, id: r.id, deleted: !!r.deleted, data: r.deleted ? null : JSON.parse(r.data) }));
   const top = await env.DB.prepare("SELECT v FROM meta WHERE k = 'seq'").first();
@@ -167,7 +208,6 @@ const isZombie = (t) => t.status === 0 && !t.isNote && (postponesSince(t) >= ZOM
   ((t.listId || 0) === 0 && t.dueDate == null && now() - Math.max(t.createdAt || 0, sinceReset(t)) > ZOMBIE_INBOX_MS));
 const REASONS = { info: "חסר מידע", someone: "תלוי במישהו", heavy: "כבד מדי", mood: "לא בא לי" };
 function taskView(t, listsById, byId) {
-  const dep = t.dependsOn != null && byId ? byId.get(t.dependsOn) : null;
   return {
     id: t.id, title: t.title, description: t.description || undefined,
     list: t.listId ? (listsById.get(t.listId)?.name ?? "רשימה " + t.listId) : "כללי",
@@ -176,28 +216,12 @@ function taskView(t, listsById, byId) {
     status: t.status === 1 ? "done" : t.status === 2 ? "won't do" : "open",
     tags: t.tags?.length ? t.tags : undefined, subtasks: t.subtasks?.length ? t.subtasks.map((s) => (s.done ? "[x] " : "[ ] ") + s.title) : undefined,
     repeats: t.repeat ? true : undefined, is_note: t.isNote || undefined,
-    first_step: t.firstStep || undefined, first_step_started: t.firstStep && t.firstStepDone ? true : undefined,
-    easy: t.easy || undefined, estimate_minutes: t.estimateMin || undefined,
-    waiting_for: dep ? { id: dep.id, title: dep.title, open: dep.status === 0 } : undefined,
+    estimate_minutes: t.estimateMin || undefined,
     postponed: postponesSince(t) || undefined, zombie: isZombie(t) || undefined,
   };
 }
-const isWaiting = (t, byId) => t.dependsOn != null && byId.get(t.dependsOn)?.status === 0;
-function applyCommonFields(t, a, byId) {
-  if (a.first_step !== undefined) { const v = String(a.first_step || "").trim(); if (v !== (t.firstStep || "")) { t.firstStep = v; t.firstStepDone = false; } }
-  if (a.easy !== undefined) t.easy = !!a.easy;
+function applyCommonFields(t, a) {
   if (a.estimate_minutes !== undefined) t.estimateMin = a.estimate_minutes ? Math.max(1, Math.round(Number(a.estimate_minutes))) : null;
-  if (a.waiting_for !== undefined) {
-    if (!a.waiting_for) t.dependsOn = null;
-    else {
-      const id = Number(a.waiting_for);
-      if (id === t.id) throw new Error("A task can't wait for itself.");
-      if (!byId.get(id)) throw new Error("No task with id " + id + " to wait for.");
-      let cur = byId.get(id), hops = 0; // no loops
-      while (cur && cur.dependsOn != null && hops++ < 50) { if (cur.dependsOn === t.id) throw new Error("That would make the two tasks wait for each other."); cur = byId.get(cur.dependsOn); }
-      t.dependsOn = id;
-    }
-  }
 }
 function addSteps(t, steps) {
   let id = Date.now();
@@ -216,15 +240,15 @@ const activity = (t, text) => [...(t.activity || []), { at: now(), text }];
 
 const TOOLS = [
   { name: "list_lists", description: "List the user's task lists in Ticked, with how many open tasks each has.", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
-  { name: "list_tasks", description: "List tasks from Ticked. Filter by list name and/or by when: today (due today or overdue, without tasks still waiting for another task), tomorrow, week (next 7 days), overdue, nodate, all (all open tasks), waiting (blocked by another open task), zombie (postponed 3 times or stuck two weeks in the inbox), done (completed in the last 30 days).",
-    inputSchema: { type: "object", properties: { list: { type: "string", description: "List name, e.g. עבודה. Leave out for all lists." }, when: { type: "string", enum: ["today", "tomorrow", "week", "overdue", "nodate", "all", "waiting", "zombie", "done"] }, limit: { type: "integer", minimum: 1, maximum: 500 } } }, annotations: { readOnlyHint: true } },
+  { name: "list_tasks", description: "List tasks from Ticked. Filter by list name and/or by when: today (due today or overdue), tomorrow, week (next 7 days), overdue, nodate, all (all open tasks), zombie (postponed 3 times or stuck two weeks in the inbox), done (completed in the last 30 days).",
+    inputSchema: { type: "object", properties: { list: { type: "string", description: "List name, e.g. עבודה. Leave out for all lists." }, when: { type: "string", enum: ["today", "tomorrow", "week", "overdue", "nodate", "all", "zombie", "done"] }, limit: { type: "integer", minimum: 1, maximum: 500 } } }, annotations: { readOnlyHint: true } },
   { name: "search_tasks", description: "Search tasks by words in the title, description, tags or subtasks.", inputSchema: { type: "object", properties: { query: { type: "string" }, include_done: { type: "boolean" } }, required: ["query"] }, annotations: { readOnlyHint: true } },
   { name: "get_task", description: "Get one task by id, with all its details.", inputSchema: { type: "object", properties: { id: { type: "integer" } }, required: ["id"] }, annotations: { readOnlyHint: true } },
   { name: "create_task", description: "Add a new task to Ticked. Dates are YYYY-MM-DD in the user's time zone, times HH:MM (24h).",
-    inputSchema: { type: "object", properties: { title: { type: "string" }, description: { type: "string" }, list: { type: "string", description: "List name; default כללי (inbox)." }, priority: { type: "string", enum: PRI }, due_date: { type: "string" }, due_time: { type: "string" }, tags: { type: "array", items: { type: "string" } }, subtasks: { type: "array", items: { type: "string" } }, first_step: { type: "string", description: "A tiny first action of 2-3 minutes that gets the task started, e.g. 'לפתוח את התיקייה ולראות מה חסר'. Empty string removes it." }, easy: { type: "boolean", description: "Quick or easy task; shown in the short-day view." }, estimate_minutes: { type: "integer" }, waiting_for: { type: "integer", description: "Id of a task that must be done first. The task hides from Today until that one is done. 0 removes it." } }, required: ["title"] } },
-  { name: "update_task", description: "Change a task's title, description, list, priority, tags, date, time, first step, easy flag, estimate or what it waits for. Send only what changes. Send due_date as an empty string to remove the date. Rewording a stuck (zombie) task as a clear action clears its zombie mark.",
-    inputSchema: { type: "object", properties: { id: { type: "integer" }, title: { type: "string" }, description: { type: "string" }, list: { type: "string" }, priority: { type: "string", enum: PRI }, due_date: { type: "string" }, due_time: { type: "string" }, tags: { type: "array", items: { type: "string" } }, first_step: { type: "string", description: "A tiny first action of 2-3 minutes that gets the task started, e.g. 'לפתוח את התיקייה ולראות מה חסר'. Empty string removes it." }, easy: { type: "boolean", description: "Quick or easy task; shown in the short-day view." }, estimate_minutes: { type: "integer" }, waiting_for: { type: "integer", description: "Id of a task that must be done first. The task hides from Today until that one is done. 0 removes it." } }, required: ["id"] } },
-  { name: "break_down_task", description: "Break a big or vague task into 3-5 short concrete steps. Make the first step tiny (2-3 minutes, e.g. open the folder and see what's missing); it becomes the task's first step and the steps are added as subtasks. Write the steps in the user's language (Hebrew).",
+    inputSchema: { type: "object", properties: { title: { type: "string" }, description: { type: "string" }, list: { type: "string", description: "List name; default כללי (inbox)." }, priority: { type: "string", enum: PRI }, due_date: { type: "string" }, due_time: { type: "string" }, tags: { type: "array", items: { type: "string" } }, subtasks: { type: "array", items: { type: "string" } }, estimate_minutes: { type: "integer" } }, required: ["title"] } },
+  { name: "update_task", description: "Change a task's title, description, list, priority, tags, date, time or estimate. Send only what changes. Send due_date as an empty string to remove the date. Rewording a stuck (zombie) task as a clear action clears its zombie mark.",
+    inputSchema: { type: "object", properties: { id: { type: "integer" }, title: { type: "string" }, description: { type: "string" }, list: { type: "string" }, priority: { type: "string", enum: PRI }, due_date: { type: "string" }, due_time: { type: "string" }, tags: { type: "array", items: { type: "string" } }, estimate_minutes: { type: "integer" } }, required: ["id"] } },
+  { name: "break_down_task", description: "Break a big or vague task into 3-5 short concrete steps. Make the first step tiny (2-3 minutes, e.g. open the folder and see what's missing). The steps are added as subtasks. Write the steps in the user's language.",
     inputSchema: { type: "object", properties: { id: { type: "integer" }, steps: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 8 }, replace_subtasks: { type: "boolean", description: "Remove the existing subtasks first." } }, required: ["id", "steps"] } },
   { name: "complete_task", description: "Mark a task as done. A repeating task moves to its next date when the phone syncs.", inputSchema: { type: "object", properties: { id: { type: "integer" } }, required: ["id"] } },
   { name: "reopen_task", description: "Mark a done task as open again.", inputSchema: { type: "object", properties: { id: { type: "integer" } }, required: ["id"] } },
@@ -233,19 +257,19 @@ const TOOLS = [
   { name: "archive_task", description: "Archive a task the user no longer wants to do (marked won't do, no penalty). Good for zombie tasks.", inputSchema: { type: "object", properties: { id: { type: "integer" } }, required: ["id"] } },
 ];
 
-async function callTool(env, name, a) {
+async function callTool(env, uid, name, a) {
   const db = env.DB, tz = env.TZ || "Asia/Jerusalem";
-  const lists = (await getRecords(db, "lists")).sort((x, y) => (x.sortOrder || 0) - (y.sortOrder || 0));
+  const lists = (await getRecords(db, uid, "lists")).sort((x, y) => (x.sortOrder || 0) - (y.sortOrder || 0));
   const listsById = new Map(lists.map((l) => [l.id, l]));
   const today = todayEpochDay(tz);
-  const mustTask = async (id) => { const t = await getRecord(db, "tasks", id); if (!t) throw new Error("No task with id " + id); return t; };
-  const allTasks = await getRecords(db, "tasks");
+  const mustTask = async (id) => { const t = await getRecord(db, uid, "tasks", id); if (!t) throw new Error("No task with id " + id); return t; };
+  const allTasks = await getRecords(db, uid, "tasks");
   const byId = new Map(allTasks.map((t) => [t.id, t]));
   const view = (t) => taskView(t, listsById, byId);
   const label = env.AI_LABEL || "חיבור AI";
   switch (name) {
     case "list_lists": {
-      const tasks = (await getRecords(db, "tasks")).filter((t) => t.status === 0 && !t.isNote);
+      const tasks = allTasks.filter((t) => t.status === 0 && !t.isNote);
       const count = (id) => tasks.filter((t) => (t.listId || 0) === id).length;
       return { today: dayToIso(today), lists: [{ name: "כללי", open_tasks: count(0) }, ...lists.map((l) => ({ name: l.name, open_tasks: count(l.id) }))] };
     }
@@ -262,8 +286,7 @@ async function callTool(env, name, a) {
         else {
           tasks = tasks.filter((t) => t.status === 0);
           const d = (t) => t.dueDate;
-          if (w === "today") tasks = tasks.filter((t) => d(t) != null && d(t) <= today && !isWaiting(t, byId));
-          else if (w === "waiting") tasks = tasks.filter((t) => isWaiting(t, byId));
+          if (w === "today") tasks = tasks.filter((t) => d(t) != null && d(t) <= today);
           else if (w === "zombie") tasks = tasks.filter(isZombie);
           else if (w === "tomorrow") tasks = tasks.filter((t) => d(t) === today + 1);
           else if (w === "week") tasks = tasks.filter((t) => d(t) != null && d(t) <= today + 7);
@@ -283,9 +306,9 @@ async function callTool(env, name, a) {
         dueDate: a.due_date ? isoToDay(a.due_date) : null, dueTime: a.due_time ? hmToMin(a.due_time) : null, tags: Array.isArray(a.tags) ? a.tags.map(String) : [],
         status: 0, createdAt: now(), sortOrder: now(), activity: [{ at: now(), text: "נוצרה דרך " + label }] };
       if (t.dueTime != null && t.dueDate == null) t.dueDate = today;
-      applyCommonFields(t, a, byId);
+      applyCommonFields(t, a);
       if (a.subtasks) t.subtasks = addSteps(t, a.subtasks);
-      await putRecord(db, "tasks", t.id, t);
+      await putRecord(db, uid, "tasks", t.id, t);
       return { created: view(t), note: "The task reaches the phone the next time Ticked syncs." };
     }
     case "update_task": {
@@ -299,10 +322,10 @@ async function callTool(env, name, a) {
       if (a.due_time !== undefined) t.dueTime = a.due_time === "" || a.due_time === null ? null : hmToMin(a.due_time);
       if (t.dueDate == null) { t.dueTime = null; t.endTime = null; }
       const wasZombie = isZombie(t);
-      applyCommonFields(t, a, byId);
-      if (wasZombie && (a.title !== undefined || a.first_step)) t.zombieAfter = now();
+      applyCommonFields(t, a);
+      if (wasZombie && a.title !== undefined) t.zombieAfter = now();
       t.activity = activity(t, "עודכנה דרך " + label);
-      await putRecord(db, "tasks", t.id, t);
+      await putRecord(db, uid, "tasks", t.id, t);
       return { updated: view(t) };
     }
     case "break_down_task": {
@@ -310,17 +333,16 @@ async function callTool(env, name, a) {
       const steps = (Array.isArray(a.steps) ? a.steps : []).map((x) => String(x || "").trim()).filter(Boolean);
       if (!steps.length) throw new Error("steps is empty");
       if (a.replace_subtasks) t.subtasks = [];
-      t.firstStep = steps[0]; t.firstStepDone = false;
       t.subtasks = addSteps(t, steps);
       if (isZombie(t)) t.zombieAfter = now();
       t.activity = activity(t, "פורקה לצעדים דרך " + label);
-      await putRecord(db, "tasks", t.id, t);
+      await putRecord(db, uid, "tasks", t.id, t);
       return { updated: view(t) };
     }
     case "archive_task": {
       const t = await mustTask(a.id);
       t.status = 2; t.completedAt = now(); t.activity = activity(t, "הועברה לארכיון דרך " + label);
-      await putRecord(db, "tasks", t.id, t);
+      await putRecord(db, uid, "tasks", t.id, t);
       return { archived: view(t) };
     }
     case "complete_task": case "reopen_task": {
@@ -328,9 +350,8 @@ async function callTool(env, name, a) {
       const done = name === "complete_task";
       t.status = done ? 1 : 0; t.completedAt = done ? now() : null;
       t.activity = activity(t, (done ? "הושלמה" : "נפתחה מחדש") + " דרך " + label);
-      await putRecord(db, "tasks", t.id, t);
-      const freed = done ? allTasks.filter((x) => x.status === 0 && x.dependsOn === t.id).map((x) => ({ id: x.id, title: x.title })) : [];
-      return { [done ? "completed" : "reopened"]: view(t), ...(freed.length ? { unblocked: freed, note: "These tasks were waiting for this one and are free now. Offer to schedule them." } : {}) };
+      await putRecord(db, uid, "tasks", t.id, t);
+      return { [done ? "completed" : "reopened"]: view(t) };
     }
     case "move_task_date": {
       const t = await mustTask(a.id);
@@ -340,7 +361,7 @@ async function callTool(env, name, a) {
       else throw new Error("Give due_date or days.");
       if (before != null && t.dueDate > before && t.status === 0) t.postpones = [...(t.postpones || []), { at: now(), reason: REASONS[a.reason] ? a.reason : "" }];
       t.activity = activity(t, "הוזזה ל־" + dayToIso(t.dueDate) + " דרך " + label);
-      await putRecord(db, "tasks", t.id, t);
+      await putRecord(db, uid, "tasks", t.id, t);
       return { moved: view(t) };
     }
   }
@@ -350,7 +371,9 @@ async function callTool(env, name, a) {
 async function handleMcp(req, env, origin) {
   const resourceMeta = `${origin}/.well-known/oauth-protected-resource`;
   const unauthorized = () => new Response(JSON.stringify({ error: "invalid_token" }), { status: 401, headers: { "Content-Type": "application/json", "WWW-Authenticate": `Bearer resource_metadata="${resourceMeta}"`, ...CORS } });
-  if (!(await tokenRow(env.DB, bearer(req), ["access"]))) return unauthorized();
+  const tok = await tokenRow(env.DB, bearer(req), ["access"]);
+  if (!tok) return unauthorized();
+  if (tok.uid !== OWNER && !(await userRow(env.DB, tok.uid))) return unauthorized();
   if (req.method === "GET") return new Response("This server answers MCP over POST.", { status: 405, headers: { Allow: "POST", ...CORS } });
   if (req.method === "DELETE") return new Response(null, { status: 204, headers: CORS });
   let msg; try { msg = await req.json(); } catch { return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400); }
@@ -363,7 +386,7 @@ async function handleMcp(req, env, origin) {
         const asked = m.params?.protocolVersion;
         return ok({ protocolVersion: MCP_VERSIONS.includes(asked) ? asked : MCP_VERSIONS[0], capabilities: { tools: { listChanged: false } },
           serverInfo: { name: "ticked", title: "Ticked", version: VERSION },
-          instructions: "Ticked is the user's personal task app (Hebrew). Dates are YYYY-MM-DD in the user's time zone. Look tasks up with list_tasks or search_tasks before changing them, and use the task id. Ticked fights procrastination: when the user wants to break a task down, use break_down_task with a tiny 2-3 minute first step; tasks marked zombie were postponed again and again, so suggest rewording them as a clear action, keeping only the next step, or archiving them." });
+          instructions: "Ticked is the user's personal task app (Hebrew, English or Spanish; answer in the user's language). Dates are YYYY-MM-DD in the user's time zone. Look tasks up with list_tasks or search_tasks before changing them, and use the task id. Ticked fights procrastination: when the user wants to break a task down, use break_down_task with a tiny 2-3 minute first step; tasks marked zombie were postponed again and again, so suggest rewording them as a clear action, keeping only the next step, or archiving them." });
       }
       case "ping": return ok({});
       case "tools/list": return ok({ tools: TOOLS });
@@ -371,7 +394,7 @@ async function handleMcp(req, env, origin) {
         const tool = TOOLS.find((t) => t.name === m.params?.name);
         if (!tool) return { jsonrpc: "2.0", id: m.id, error: { code: -32602, message: "Unknown tool: " + m.params?.name } };
         try {
-          const r = await callTool(env, tool.name, m.params?.arguments || {});
+          const r = await callTool(env, tok.uid, tool.name, m.params?.arguments || {});
           return ok({ content: [{ type: "text", text: JSON.stringify(r, null, 1) }], structuredContent: r, isError: false });
         } catch (e) {
           return ok({ content: [{ type: "text", text: String(e.message || e) }], isError: true });
@@ -464,7 +487,7 @@ async function claimPassword(env, pw, code) {
   if (await isClaimed(env)) return "already_set";
   if (env.SETUP_CODE) {
     if (await tooManyFails(env.DB)) return "locked";
-    if (!code || !(await sameSecret(String(code).trim(), String(env.SETUP_CODE).trim()))) { await env.DB.prepare("INSERT INTO fails (at) VALUES (?)").bind(now()).run(); return "bad_code"; }
+    if (!code || !(await sameSecret(String(code).trim(), String(env.SETUP_CODE).trim()))) { await addFail(env.DB); return "bad_code"; }
   }
   if (pw.length < 8) return "short_password";
   const salt = randomToken(16), h = await pbkdf2(pw, salt);
@@ -502,15 +525,16 @@ async function handleAuthorize(req, env, url) {
   const form = (err) => page("חיבור ל־Ticked", `<h1>לתת גישה למשימות שלך?</h1>
 <p><b>${esc(client.name || "אפליקציה")}</b> (<code>${esc(host)}</code>) מבקשת לקרוא את המשימות והרשימות שלך ב־Ticked, להוסיף משימות, לעדכן אותן ולסמן אותן כבוצעו.</p>
 ${err ? `<p class="err">${esc(err)}</p>` : ""}<form method="post" action="/authorize">${hidden}
-<input type="password" name="password" placeholder="הסיסמה של שרת Ticked" autocomplete="current-password" required>
+<input type="email" name="email" placeholder="אימייל (את הבעלים של השרת: להשאיר ריק)" autocomplete="username" value="${esc(p.email || "")}">
+<input type="password" name="password" placeholder="סיסמה" autocomplete="current-password" required>
 <button type="submit" name="decision" value="allow">אשר גישה</button><button class="no" type="submit" name="decision" value="deny">לא עכשיו</button></form>`);
   if (req.method === "GET") return form();
   if (p.decision !== "allow") return back({ error: "access_denied", state: p.state });
-  const r = await checkPassword(env, p.password);
+  const r = normEmail(p.email) ? await checkEmailLogin(env, p.email, p.password) : ((await checkPassword(env, p.password)) === "ok" ? OWNER : "bad");
   if (r === "locked") return form("יותר מדי ניסיונות שגויים. נסה שוב בעוד רבע שעה.");
-  if (r !== "ok") return form("הסיסמה לא נכונה.");
+  if (r === "bad") return form(normEmail(p.email) ? "האימייל או הסיסמה לא נכונים." : "הסיסמה לא נכונה.");
   const code = randomToken();
-  await env.DB.prepare("INSERT INTO codes (hash, client_id, redirect_uri, challenge, expires) VALUES (?, ?, ?, ?, ?)").bind(await sha256(code), client.id, p.redirect_uri, p.code_challenge, now() + CODE_TTL).run();
+  await env.DB.prepare("INSERT INTO codes (hash, client_id, redirect_uri, challenge, expires, uid) VALUES (?, ?, ?, ?, ?, ?)").bind(await sha256(code), client.id, p.redirect_uri, p.code_challenge, now() + CODE_TTL, r).run();
   return back({ code, state: p.state });
 }
 
@@ -520,8 +544,8 @@ async function handleToken(req, env) {
   const basic = (req.headers.get("Authorization") || "").match(/^Basic\s+(.+)$/i);
   if (basic && !p.client_id) { try { p.client_id = decodeURIComponent(atob(basic[1]).split(":")[0]); } catch {} }
   const fail = (error, d) => json({ error, error_description: d }, 400, { "Cache-Control": "no-store" });
-  const tokens = async (clientId) => ({ access_token: await issueToken(env.DB, "access", clientId, ACCESS_TTL), token_type: "Bearer", expires_in: Math.floor(ACCESS_TTL / 1000),
-    refresh_token: await issueToken(env.DB, "refresh", clientId, REFRESH_TTL), scope: "tasks" });
+  const tokens = async (clientId, uid) => ({ access_token: await issueToken(env.DB, "access", clientId, ACCESS_TTL, uid), token_type: "Bearer", expires_in: Math.floor(ACCESS_TTL / 1000),
+    refresh_token: await issueToken(env.DB, "refresh", clientId, REFRESH_TTL, uid), scope: "tasks" });
   if (p.grant_type === "authorization_code") {
     const row = p.code ? await env.DB.prepare("SELECT * FROM codes WHERE hash = ?").bind(await sha256(p.code)).first() : null;
     if (row) await env.DB.prepare("DELETE FROM codes WHERE hash = ?").bind(row.hash).run(); // one use only
@@ -529,25 +553,31 @@ async function handleToken(req, env) {
     if (row.client_id !== p.client_id || row.redirect_uri !== p.redirect_uri) return fail("invalid_grant", "client or redirect mismatch");
     const challenge = b64url(await crypto.subtle.digest("SHA-256", enc.encode(String(p.code_verifier || ""))));
     if (challenge !== row.challenge) return fail("invalid_grant", "PKCE check failed");
-    return json(await tokens(row.client_id), 200, { "Cache-Control": "no-store" });
+    return json(await tokens(row.client_id, row.uid || OWNER), 200, { "Cache-Control": "no-store" });
   }
   if (p.grant_type === "refresh_token") {
     const row = await tokenRow(env.DB, p.refresh_token, ["refresh"]);
     if (!row || (p.client_id && p.client_id !== row.client_id)) return fail("invalid_grant", "refresh token unknown or expired");
     await env.DB.prepare("DELETE FROM tokens WHERE hash = ?").bind(row.hash).run(); // rotate
-    return json(await tokens(row.client_id), 200, { "Cache-Control": "no-store" });
+    return json(await tokens(row.client_id, row.uid || OWNER), 200, { "Cache-Control": "no-store" });
   }
   return fail("unsupported_grant_type");
 }
 
 // ---------------- Gemini (the owner's own Google AI Studio key, kept on this server) ----------------
 const GEMINI = "https://generativelanguage.googleapis.com/v1beta";
-const geminiKey = async (db) => (await db.prepare("SELECT v FROM meta WHERE k = 'gemini_key'").first())?.v || null;
-async function handleAi(req, env, what) {
+// Each person keeps their own key: the owner's stays where 1.1.0 put it, everyone else's is on their account.
+const geminiKey = async (db, uid) => uid === OWNER
+  ? (await db.prepare("SELECT v FROM meta WHERE k = 'gemini_key'").first())?.v || null
+  : (await userRow(db, uid))?.gemini_key || null;
+const setGeminiKey = (db, uid, key) => uid === OWNER
+  ? (key ? db.prepare("INSERT INTO meta (k, v) VALUES ('gemini_key', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").bind(key) : db.prepare("DELETE FROM meta WHERE k = 'gemini_key'")).run()
+  : db.prepare("UPDATE users SET gemini_key = ? WHERE id = ?").bind(key || null, uid).run();
+async function handleAi(req, env, what, uid) {
   const db = env.DB;
-  if (what === "status") return json({ has_key: !!(await geminiKey(db)) });
+  if (what === "status") return json({ has_key: !!(await geminiKey(db, uid)) });
   if (what === "key") {
-    if (req.method === "DELETE") { await db.prepare("DELETE FROM meta WHERE k = 'gemini_key'").run(); return json({ ok: true }); }
+    if (req.method === "DELETE") { await setGeminiKey(db, uid, null); return json({ ok: true }); }
     if (req.method !== "POST") return json({ error: "method" }, 405);
     const b = await req.json().catch(() => ({}));
     const key = String(b.key || "").trim();
@@ -556,11 +586,11 @@ async function handleAi(req, env, what) {
     if (!r) return json({ error: "unreachable" }, 502);
     if (r.status === 400 || r.status === 401 || r.status === 403) return json({ error: "bad_key" }, 400);
     if (!r.ok) return json({ error: "gemini_" + r.status }, 502);
-    await db.prepare("INSERT INTO meta (k, v) VALUES ('gemini_key', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").bind(key).run();
+    await setGeminiKey(db, uid, key);
     return json({ ok: true });
   }
   // generate: { system, prompt, json, model }
-  const key = await geminiKey(db);
+  const key = await geminiKey(db, uid);
   if (!key) return json({ error: "no_key" }, 409);
   const b = await req.json().catch(() => ({}));
   const prompt = String(b.prompt || "").slice(0, 30000), system = String(b.system || "").slice(0, 5000);
@@ -575,6 +605,178 @@ async function handleAi(req, env, what) {
   const out = await r.json().catch(() => ({}));
   const text = (out.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("");
   return json({ text });
+}
+
+// ---------------- accounts (1.2.0) ----------------
+// The owner set the server up and keeps signing in with the server password. Other people get their own
+// account, with an email and password or with Google, and see only their own tasks. New accounts need an
+// invite code from the owner unless the owner opened sign-up to everyone.
+const setting = async (db, k) => (await db.prepare("SELECT v FROM meta WHERE k = ?").bind("s_" + k).first())?.v ?? null;
+const setSetting = (db, k, v) => v === null || v === ""
+  ? db.prepare("DELETE FROM meta WHERE k = ?").bind("s_" + k).run()
+  : db.prepare("INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").bind("s_" + k, String(v)).run();
+const INVITE_TTL = 14 * 86400000;
+async function useInvite(db, code) {
+  if ((await setting(db, "signup")) === "open") return true;
+  const c = String(code || "").replace(/[\s-]/g, "").toUpperCase();
+  if (!c) return false;
+  const h = await sha256("inv:" + c);
+  const row = await db.prepare("SELECT * FROM invites WHERE hash = ?").bind(h).first();
+  if (!row || row.expires < now()) return false;
+  await db.prepare("DELETE FROM invites WHERE hash = ?").bind(h).run(); // one use only
+  return true;
+}
+async function newInvite(db) {
+  const abc = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789", a = new Uint8Array(8); crypto.getRandomValues(a);
+  const c = [...a].map((x) => abc[x % abc.length]).join("");
+  await db.prepare("DELETE FROM invites WHERE expires < ?").bind(now()).run();
+  await db.prepare("INSERT INTO invites (hash, expires, created) VALUES (?, ?, ?)").bind(await sha256("inv:" + c), now() + INVITE_TTL, now()).run();
+  return { code: c.slice(0, 4) + "-" + c.slice(4), expires: now() + INVITE_TTL };
+}
+async function me(env, uid) {
+  const u = await userRow(env.DB, uid);
+  if (uid === OWNER) return { id: OWNER, owner: true, email: u?.email || null, name: u?.name || null, google: !!u?.google_sub, has_password: true };
+  return u ? { id: u.id, owner: false, email: u.email, name: u.name, google: !!u.google_sub, has_password: !!u.pw } : null;
+}
+async function createUser(db, { email, name, pw, google_sub }) {
+  const id = "u_" + randomToken(10);
+  await db.prepare("INSERT INTO users (id, email, name, pw, google_sub, created) VALUES (?, ?, ?, ?, ?, ?)")
+    .bind(id, email || null, name ? String(name).slice(0, 80) : null, pw || null, google_sub || null, now()).run();
+  return id;
+}
+
+// Google sign-in: the app gets an ID token from Google and the server checks it here, with Google's
+// public keys. Only tokens made for this server's Google client id are accepted.
+let googleKeys = null, googleKeysAt = 0;
+async function googleKey(kid) {
+  if (!googleKeys || now() - googleKeysAt > 3600 * 1000 || !googleKeys.find((k) => k.kid === kid)) {
+    const r = await fetch("https://www.googleapis.com/oauth2/v3/certs");
+    if (!r.ok) throw new Error("google_keys_" + r.status);
+    googleKeys = (await r.json()).keys || []; googleKeysAt = now();
+  }
+  return googleKeys.find((k) => k.kid === kid) || null;
+}
+const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
+async function verifyGoogle(idToken, clientId) {
+  const parts = String(idToken || "").split(".");
+  if (parts.length !== 3 || !clientId) return null;
+  let head, body; try { head = JSON.parse(new TextDecoder().decode(unb64(parts[0]))); body = JSON.parse(new TextDecoder().decode(unb64(parts[1]))); } catch { return null; }
+  if (head.alg !== "RS256" || !head.kid) return null;
+  const jwk = await googleKey(head.kid); if (!jwk) return null;
+  const key = await crypto.subtle.importKey("jwk", { kty: "RSA", n: jwk.n, e: jwk.e, alg: "RS256", ext: true }, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+  const good = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, unb64(parts[2]), enc.encode(parts[0] + "." + parts[1]));
+  if (!good) return null;
+  const aud = Array.isArray(body.aud) ? body.aud : [body.aud];
+  if (!["accounts.google.com", "https://accounts.google.com"].includes(body.iss) || !aud.includes(clientId) || !(body.exp * 1000 > now()) || !body.sub) return null;
+  if (body.email && body.email_verified !== true && body.email_verified !== "true") return null;
+  return { sub: String(body.sub), email: body.email ? normEmail(body.email) : null, name: body.name || null };
+}
+
+async function handleAccounts(req, env, path, origin) {
+  if (path !== "/api/signup" && path !== "/api/login/google") return null;
+  const db = env.DB;
+  const body = req.method === "POST" ? await req.json().catch(() => ({})) : {};
+  if (path === "/api/signup" && req.method === "POST") {
+    if (!(await isClaimed(env))) return json({ error: "not_claimed" }, 409);
+    const email = normEmail(body.email), pw = String(body.password || "");
+    if (!goodEmail(email)) return json({ error: "bad_email" }, 400);
+    if (pw.length < 8) return json({ error: "short_password" }, 400);
+    if (await tooManyFails(db, "signup")) return json({ error: "locked" }, 429);
+    if (await db.prepare("SELECT id FROM users WHERE email = ?").bind(email).first()) return json({ error: "email_taken" }, 409);
+    if (!(await useInvite(db, body.invite))) { await addFail(db, "signup"); return json({ error: "bad_invite" }, 403); }
+    const uid = await createUser(db, { email, name: body.name, pw: await hashPw(pw) });
+    return json({ token: await appToken(db, uid), version: VERSION, user: await me(env, uid) });
+  }
+  if (path === "/api/login/google" && req.method === "POST") {
+    const clientId = await setting(db, "google_client_id");
+    if (!clientId) return json({ error: "google_off" }, 409);
+    const g = await verifyGoogle(body.id_token, clientId).catch(() => null);
+    if (!g) return json({ error: "bad_google_token" }, 401);
+    let u = await db.prepare("SELECT * FROM users WHERE google_sub = ?").bind(g.sub).first();
+    if (!u && g.email) {
+      u = await db.prepare("SELECT * FROM users WHERE email = ?").bind(g.email).first();
+      if (u) await db.prepare("UPDATE users SET google_sub = ? WHERE id = ?").bind(g.sub, u.id).run(); // same verified email: the same person
+    }
+    if (!u) {
+      if (!(await useInvite(db, body.invite))) return json({ error: "needs_invite", email: g.email }, 403);
+      u = await userRow(db, await createUser(db, { email: g.email, name: g.name, google_sub: g.sub }));
+    }
+    return json({ token: await appToken(db, u.id), version: VERSION, user: await me(env, u.id) });
+  }
+  return null;
+}
+
+// Requests from a signed-in app. Returns null when the path isn't one of these.
+async function handleAccountApi(req, env, path, t) {
+  if (!(path === "/api/me" || path.startsWith("/api/account") || path.startsWith("/api/admin/"))) return null;
+  const db = env.DB, uid = t.uid || OWNER, owner = uid === OWNER;
+  const body = req.method === "POST" ? await req.json().catch(() => ({})) : {};
+  if (path === "/api/me") return json(await me(env, uid));
+  if (path === "/api/account/name" && req.method === "POST") {
+    const name = String(body.name || "").trim().slice(0, 80);
+    await db.prepare("INSERT INTO users (id, name, created) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name").bind(uid, name || null, now()).run();
+    return json(await me(env, uid));
+  }
+  if (path === "/api/account/password" && req.method === "POST") {
+    if (owner) return json({ error: "owner_uses_server_password" }, 409);
+    const u = await userRow(db, uid), pw = String(body.password || "");
+    if (pw.length < 8) return json({ error: "short_password" }, 400);
+    if (u.pw) { const r = await checkEmailLogin(env, u.email, body.old_password); if (r === "locked") return json({ error: "locked" }, 429); if (r !== uid) return json({ error: "bad_password" }, 401); }
+    await db.prepare("UPDATE users SET pw = ? WHERE id = ?").bind(await hashPw(pw), uid).run();
+    await db.prepare("DELETE FROM tokens WHERE uid = ? AND hash != ?").bind(uid, t.hash).run(); // sign out everywhere else
+    return json({ ok: true });
+  }
+  if (path === "/api/account/email" && req.method === "POST" && owner) {
+    // the owner may add an email, so they can also sign in by email or with Google
+    const email = normEmail(body.email);
+    if (email && !goodEmail(email)) return json({ error: "bad_email" }, 400);
+    const other = email ? await db.prepare("SELECT id FROM users WHERE email = ? AND id != ?").bind(email, OWNER).first() : null;
+    if (other) return json({ error: "email_taken" }, 409);
+    await db.prepare("INSERT INTO users (id, email, created) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET email = excluded.email").bind(OWNER, email || null, now()).run();
+    return json(await me(env, uid));
+  }
+  if (path === "/api/account/google" && req.method === "POST") {
+    // link Google to the signed-in account
+    const clientId = await setting(db, "google_client_id");
+    if (!clientId) return json({ error: "google_off" }, 409);
+    const g = await verifyGoogle(body.id_token, clientId).catch(() => null);
+    if (!g) return json({ error: "bad_google_token" }, 401);
+    const other = await db.prepare("SELECT id FROM users WHERE google_sub = ? AND id != ?").bind(g.sub, uid).first();
+    if (other) return json({ error: "google_taken" }, 409);
+    await db.prepare("INSERT INTO users (id, google_sub, created) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET google_sub = excluded.google_sub").bind(uid, g.sub, now()).run();
+    return json(await me(env, uid));
+  }
+  if (path === "/api/account" && req.method === "DELETE") {
+    if (owner) return json({ error: "owner_cannot_delete" }, 409);
+    await db.batch([db.prepare("DELETE FROM records WHERE uid = ?").bind(uid), db.prepare("DELETE FROM tokens WHERE uid = ?").bind(uid), db.prepare("DELETE FROM users WHERE id = ?").bind(uid)]);
+    return json({ ok: true });
+  }
+  // the owner's controls
+  if (path.startsWith("/api/admin/")) {
+    if (!owner) return json({ error: "owner_only" }, 403);
+    if (path === "/api/admin/settings") {
+      if (req.method === "POST") {
+        if (body.signup !== undefined) await setSetting(db, "signup", body.signup === "open" ? "open" : "invite");
+        if (body.google_client_id !== undefined) {
+          const id = String(body.google_client_id || "").trim();
+          if (id && !/^[\w-]{5,100}\.apps\.googleusercontent\.com$/.test(id)) return json({ error: "bad_client_id" }, 400);
+          await setSetting(db, "google_client_id", id);
+        }
+      }
+      return json({ signup: (await setting(db, "signup")) || "invite", google_client_id: (await setting(db, "google_client_id")) || "" });
+    }
+    if (path === "/api/admin/invite" && req.method === "POST") return json(await newInvite(db));
+    if (path === "/api/admin/users") {
+      const { results } = await db.prepare("SELECT u.id, u.email, u.name, u.created, u.google_sub IS NOT NULL AS google, (SELECT COUNT(*) FROM records r WHERE r.uid = u.id AND r.kind = 'tasks' AND r.deleted = 0) AS tasks FROM users u WHERE u.id != 'owner' ORDER BY u.created").all();
+      return json({ users: results.map((r) => ({ ...r, google: !!r.google })) });
+    }
+    const m = path.match(/^\/api\/admin\/users\/(u_[0-9a-f]{20})$/);
+    if (m && req.method === "DELETE") {
+      await db.batch([db.prepare("DELETE FROM records WHERE uid = ?").bind(m[1]), db.prepare("DELETE FROM tokens WHERE uid = ?").bind(m[1]), db.prepare("DELETE FROM users WHERE id = ?").bind(m[1])]);
+      return json({ ok: true });
+    }
+  }
+  return null;
 }
 
 // ---------------- router ----------------
@@ -600,7 +802,7 @@ export default {
         const b = await req.json().catch(() => ({}));
         const r = await claimPassword(env, String(b.password || ""), b.setup_code);
         if (r !== "ok") return json({ error: r }, r === "short_password" ? 400 : r === "bad_code" ? 403 : r === "locked" ? 429 : 409);
-        return json({ token: await issueToken(env.DB, "app", "app", 10 * 365 * 24 * 3600 * 1000), version: VERSION });
+        return json({ token: await appToken(env.DB, OWNER), version: VERSION });
       }
       if (path === "/setup" && req.method === "POST") {
         const f = Object.fromEntries(await req.formData());
@@ -613,24 +815,35 @@ export default {
         if (r !== "ok") return page("Ticked", "<h1>הסיסמה כבר נקבעה</h1><p>לשרת הזה כבר יש סיסמה.</p>");
         return page("Ticked", `<h1>הסיסמה נשמרה ✓</h1><p>השרת מוכן. באפליקציה מתחברים עם הכתובת <code>${esc(origin)}</code> והסיסמה הזו, וב־Claude או ב־ChatGPT מוסיפים מחבר עם הכתובת <code>${esc(origin)}/mcp</code>.</p>`);
       }
-      if (path === "/api/info") return json({ version: VERSION, claimed: await isClaimed(env) });
+      if (path === "/api/info") return json({ version: VERSION, claimed: await isClaimed(env), accounts: true,
+        signup: (await setting(env.DB, "signup")) || "invite", google_client_id: (await setting(env.DB, "google_client_id")) || null });
       if (path === "/api/login" && req.method === "POST") {
         const b = await req.json().catch(() => ({}));
+        if (normEmail(b.email)) {
+          const r = await checkEmailLogin(env, b.email, b.password);
+          if (r === "locked") return json({ error: "locked" }, 429);
+          if (r === "bad") return json({ error: "bad_password" }, 401);
+          return json({ token: await appToken(env.DB, r), version: VERSION, user: await me(env, r) });
+        }
         const r = await checkPassword(env, b.password);
         if (r === "locked") return json({ error: "locked" }, 429);
         if (r !== "ok") return json({ error: "bad_password" }, 401);
-        return json({ token: await issueToken(env.DB, "app", "app", 10 * 365 * 24 * 3600 * 1000), version: VERSION });
+        return json({ token: await appToken(env.DB, OWNER), version: VERSION, user: await me(env, OWNER) });
       }
+      { const r = await handleAccounts(req, env, path, origin); if (r) return r; }
       if (path.startsWith("/api/")) {
         const t = await tokenRow(env.DB, bearer(req), ["app"]);
         if (!t) return json({ error: "unauthorized" }, 401);
-        if (path === "/api/sync" && req.method === "POST") return await handleSync(req, env);
+        const uid = t.uid || OWNER;
+        if (uid !== OWNER && !(await userRow(env.DB, uid))) return json({ error: "unauthorized" }, 401);
+        if (path === "/api/sync" && req.method === "POST") return await handleSync(req, env, uid);
         if (path === "/api/logout" && req.method === "POST") { await env.DB.prepare("DELETE FROM tokens WHERE hash = ?").bind(t.hash).run(); return json({ ok: true }); }
-        if (path === "/api/disconnect-ai" && req.method === "POST") { await env.DB.prepare("DELETE FROM tokens WHERE kind IN ('access','refresh')").run(); return json({ ok: true }); }
-        if (path === "/api/ai") return await handleAi(req, env, "status");
-        if (path === "/api/ai/key") return await handleAi(req, env, "key");
-        if (path === "/api/ai/generate" && req.method === "POST") return await handleAi(req, env, "generate");
-        if (path === "/api/status") return json({ version: VERSION, records: (await env.DB.prepare("SELECT COUNT(*) AS n FROM records WHERE deleted = 0").first()).n });
+        if (path === "/api/disconnect-ai" && req.method === "POST") { await env.DB.prepare("DELETE FROM tokens WHERE kind IN ('access','refresh') AND uid = ?").bind(uid).run(); return json({ ok: true }); }
+        if (path === "/api/ai") return await handleAi(req, env, "status", uid);
+        if (path === "/api/ai/key") return await handleAi(req, env, "key", uid);
+        if (path === "/api/ai/generate" && req.method === "POST") return await handleAi(req, env, "generate", uid);
+        if (path === "/api/status") return json({ version: VERSION, records: (await env.DB.prepare("SELECT COUNT(*) AS n FROM records WHERE uid = ? AND deleted = 0").bind(uid).first()).n });
+        { const r = await handleAccountApi(req, env, path, t); if (r) return r; }
       }
       return json({ error: "not_found" }, 404);
     } catch (e) {
